@@ -4,7 +4,10 @@
   "latest": "",
   "versions": {},
   "imports": [
-    "tar"
+    "tar",
+    "tar_file",
+    "tar_sys",
+    "tar_sys_linux"
   ],
   "verified_targets": []
 }
