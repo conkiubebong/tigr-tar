@@ -1,0 +1,10 @@
+{
+  "name": "tigr-tar",
+  "description": "Tar archives for Tigr: ustar, pax and GNU readers and writers, gzip wrapping, streaming, path safety.",
+  "latest": "",
+  "versions": {},
+  "imports": [
+    "tar"
+  ],
+  "verified_targets": []
+}
