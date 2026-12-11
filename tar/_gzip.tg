@@ -1,0 +1,79 @@
+"""gzip wrapping of the sans-IO tar reader and writer (tar.gz / .tgz) over tigr-compression."""
+
+from compression_stream import GzipDecoder, GzipEncoder, gzip_decoder, gzip_encoder
+from tar._reader import TarReader
+from tar._writer import TarWriter
+
+
+class GzipTarReader:
+    """TarReader behind a gzip decoder: feed compressed chunks, poll like a TarReader.
+
+    `reader` is the inner TarReader, so `gz.reader.entry` and `gz.reader.data` carry the results.
+    `max_output` caps the decompressed size (decompression bomb limit).
+    """
+
+    dec: GzipDecoder
+    reader: TarReader
+
+    def __init__(self, max_output: int) -> None:
+        self.dec = gzip_decoder(max_output, True)
+        self.reader = TarReader()
+
+    def feed(self, chunk: list[int]) -> None:
+        """Add compressed bytes."""
+        self.reader.feed(self.dec.feed(chunk))
+
+    def poll(self) -> int:
+        """Next event of the inner reader (EV_NEED, EV_ENTRY, ...)."""
+        return self.reader.poll()
+
+    def finish(self) -> None:
+        """End of input: the gzip stream and the tar stream must both be complete."""
+        self.dec.finish()
+        self.reader.finish()
+
+
+class GzipTarWriter:
+    """TarWriter in front of a gzip encoder: `writer` takes the members, take() returns compressed bytes."""
+
+    enc: GzipEncoder
+    writer: TarWriter
+    done: bool
+
+    def __init__(self, level: int) -> None:
+        self.enc = gzip_encoder(level)
+        self.writer = TarWriter()
+        self.done = False
+
+    def take(self) -> list[int]:
+        """Compressed bytes ready so far (may be empty; the encoder buffers)."""
+        raw: list[int] = self.writer.take()
+        if len(raw) == 0:
+            return []
+        return self.enc.feed(raw)
+
+    def finish(self) -> list[int]:
+        """Trailer blocks, end of the gzip member; returns every compressed byte not yet taken."""
+        out: list[int] = []
+        if not self.done:
+            self.done = True
+            raw: list[int] = self.writer.finish()
+            out.extend(self.enc.feed(raw))
+            out.extend(self.enc.finish())
+        return out
+
+
+def gzip_tar(archive: list[int], level: int) -> list[int]:
+    """Compress a finished tar archive into a .tar.gz byte list."""
+    enc: GzipEncoder = gzip_encoder(level)
+    out: list[int] = enc.feed(archive)
+    out.extend(enc.finish())
+    return out
+
+
+def gunzip_tar(data: list[int], max_output: int) -> list[int]:
+    """Decompress a .tar.gz byte list (concatenated members allowed) to the tar bytes."""
+    dec: GzipDecoder = gzip_decoder(max_output, True)
+    out: list[int] = dec.feed(data)
+    dec.finish()
+    return out

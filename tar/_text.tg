@@ -1,0 +1,64 @@
+"""UTF-8 conversion between Tigr text and the byte fields of a tar header."""
+
+
+def utf8_encode(s: str) -> list[int]:
+    """The UTF-8 bytes of `s` (no terminator)."""
+    raw: list[u8] = s.encode_utf8z()
+    out: list[int] = []
+    for i in range(len(raw) - 1):
+        out.append(int(raw[i]))
+    return out
+
+
+def is_ascii(data: list[int]) -> bool:
+    """Every byte is below 128."""
+    for b in data:
+        if b >= 128:
+            return False
+    return True
+
+
+def utf8_decode(data: list[int], start: int, end: int) -> str:
+    """Text of data[start:end]; bytes that are not valid UTF-8 become U+FFFD."""
+    out: list[str] = []
+    i: int = start
+    while i < end:
+        b0: int = data[i]
+        if b0 < 128:
+            out.append(chr(b0))
+            i += 1
+            continue
+        need: int = 0
+        cp: int = 0
+        low: int = 128
+        if b0 >= 194 and b0 <= 223:
+            need = 1
+            cp = b0 & 31
+            low = 128
+        elif b0 >= 224 and b0 <= 239:
+            need = 2
+            cp = b0 & 15
+            low = 2048
+        elif b0 >= 240 and b0 <= 244:
+            need = 3
+            cp = b0 & 7
+            low = 65536
+        ok: bool = need > 0
+        for k in range(need):
+            if i + 1 + k >= end:
+                ok = False
+                break
+            bk: int = data[i + 1 + k]
+            if (bk & 192) != 128:
+                ok = False
+                break
+            cp = (cp << 6) | (bk & 63)
+        if ok and (cp < low or cp > 1114111 or (cp >= 55296 and cp <= 57343)):
+            ok = False
+        if ok:
+            out.append(chr(cp))
+            i += 1 + need
+        else:
+            out.append(chr(65533))
+            i += 1
+    return "".join(out)

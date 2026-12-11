@@ -1,0 +1,620 @@
+﻿"""Tar header model, 512-byte block parsing and encoding (ustar, pax and GNU).
+
+Field layout, numeric rules and the choice of format follow Go's `archive/tar` (reader.go,
+writer.go, format.go) and Rust's `tar` crate (header.rs). Everything works on `list[int]` bytes.
+"""
+
+from tar._text import utf8_encode, utf8_decode, is_ascii
+
+BLOCK: int = 512
+
+FORMAT_AUTO: int = 0
+FORMAT_USTAR: int = 1
+FORMAT_PAX: int = 2
+FORMAT_GNU: int = 4
+FORMAT_V7: int = 8
+
+TYPE_REGA: int = 0
+TYPE_REG: int = 48
+TYPE_LINK: int = 49
+TYPE_SYMLINK: int = 50
+TYPE_CHAR: int = 51
+TYPE_BLOCK: int = 52
+TYPE_DIR: int = 53
+TYPE_FIFO: int = 54
+TYPE_CONT: int = 55
+TYPE_XGLOBAL: int = 103
+TYPE_XHEADER: int = 120
+TYPE_GNU_LONGLINK: int = 75
+TYPE_GNU_LONGNAME: int = 76
+TYPE_GNU_SPARSE: int = 83
+
+MAX_META: int = 1048576
+
+
+class TarEntry:
+    """One archive member.
+
+    `typeflag` is the header type byte as a number (TYPE_REG = 48 for "0"). `size` is the body
+    length in bytes (always 0 for links, devices, directories and fifos). `mtime` is whole
+    seconds since 1970. `pax_keys` / `pax_values` hold the pax records that Tigr does not
+    interpret itself (for example `SCHILY.xattr.user.k`). `format` is set by the reader.
+    `data_offset` is the position of the body in the file for entries listed by TarFile.
+    """
+
+    name: str
+    mode: int
+    uid: int
+    gid: int
+    size: int
+    mtime: int
+    typeflag: int
+    linkname: str
+    uname: str
+    gname: str
+    devmajor: int
+    devminor: int
+    format: int
+    pax_keys: list[str]
+    pax_values: list[str]
+    data_offset: int
+
+    def __init__(self) -> None:
+        self.name = ""
+        self.mode = 420
+        self.uid = 0
+        self.gid = 0
+        self.size = 0
+        self.mtime = 0
+        self.typeflag = TYPE_REG
+        self.linkname = ""
+        self.uname = ""
+        self.gname = ""
+        self.devmajor = 0
+        self.devminor = 0
+        self.format = FORMAT_AUTO
+        self.pax_keys = []
+        self.pax_values = []
+        self.data_offset = 0
+
+    def is_dir(self) -> bool:
+        """A directory entry."""
+        return self.typeflag == TYPE_DIR
+
+    def is_regular(self) -> bool:
+        """A regular file (type 0, the old NUL type, or contiguous)."""
+        return self.typeflag == TYPE_REG or self.typeflag == TYPE_REGA or self.typeflag == TYPE_CONT
+
+    def is_symlink(self) -> bool:
+        """A symbolic link."""
+        return self.typeflag == TYPE_SYMLINK
+
+    def is_hardlink(self) -> bool:
+        """A hard link to another member."""
+        return self.typeflag == TYPE_LINK
+
+    def pax_get(self, key: str) -> str:
+        """The value of a pax record, or "" when absent."""
+        for i in range(len(self.pax_keys)):
+            if self.pax_keys[i] == key:
+                return self.pax_values[i]
+        return ""
+
+    def pax_set(self, key: str, value: str) -> None:
+        """Set or add a pax record (written only in pax format)."""
+        for i in range(len(self.pax_keys)):
+            if self.pax_keys[i] == key:
+                self.pax_values[i] = value
+                return
+        self.pax_keys.append(key)
+        self.pax_values.append(value)
+
+
+def file_entry(name: str, size: int) -> TarEntry:
+    """A regular file entry with mode 0644."""
+    e: TarEntry = TarEntry()
+    e.name = name
+    e.size = size
+    return e
+
+
+def dir_entry(name: str) -> TarEntry:
+    """A directory entry with mode 0755; a trailing slash is added when missing."""
+    e: TarEntry = TarEntry()
+    if name.endswith("/"):
+        e.name = name
+    else:
+        e.name = name + "/"
+    e.typeflag = TYPE_DIR
+    e.mode = 493
+    return e
+
+
+def symlink_entry(name: str, target: str) -> TarEntry:
+    """A symbolic link entry."""
+    e: TarEntry = TarEntry()
+    e.name = name
+    e.typeflag = TYPE_SYMLINK
+    e.linkname = target
+    e.mode = 511
+    return e
+
+
+def hardlink_entry(name: str, target: str) -> TarEntry:
+    """A hard link entry (the target is another member name)."""
+    e: TarEntry = TarEntry()
+    e.name = name
+    e.typeflag = TYPE_LINK
+    e.linkname = target
+    return e
+
+
+def has_body(typeflag: int) -> bool:
+    """False for the entry types that never carry data (links, devices, directories, fifos)."""
+    return not (typeflag >= TYPE_LINK and typeflag <= TYPE_FIFO and typeflag != TYPE_CONT)
+
+
+# ------------------------------------------------------------------ numbers ---
+
+def pow8(digits: int) -> int:
+    """8 ** digits."""
+    v: int = 1
+    for i in range(digits):
+        v *= 8
+    return v
+
+
+def octal_fits(n: int, v: int) -> bool:
+    """`v` can be written in an n byte field as n-1 octal digits plus a NUL."""
+    return v >= 0 and v < pow8(n - 1)
+
+
+def parse_octal(b: list[int], start: int, n: int) -> int:
+    """Octal field with leading spaces and trailing NUL or space padding."""
+    i: int = start
+    limit: int = start + n
+    while i < limit and (b[i] == 32 or b[i] == 0):
+        i += 1
+    v: int = 0
+    while i < limit and b[i] >= 48 and b[i] <= 55:
+        v = v * 8 + (b[i] - 48)
+        if v > 1152921504606846975:
+            raise ValueError("tar: numeric field overflow")
+        i += 1
+    while i < limit:
+        if b[i] != 0 and b[i] != 32:
+            raise ValueError("tar: invalid octal field")
+        i += 1
+    return v
+
+
+def parse_numeric(b: list[int], start: int, n: int) -> int:
+    """Octal, or GNU base-256 (high bit of the first byte set) including negative values."""
+    if (b[start] & 128) == 0:
+        return parse_octal(b, start, n)
+    negative: bool = (b[start] & 64) != 0
+    v: int = 0
+    if negative:
+        v = -1
+    for i in range(n):
+        byte: int = b[start + i]
+        if i == 0:
+            byte = byte & 127
+            if negative:
+                byte = byte | 128
+        if negative:
+            v = (v << 8) | byte
+        else:
+            if v > 36028797018963967:
+                raise ValueError("tar: numeric field overflow")
+            v = (v << 8) | byte
+    return v
+
+
+def put_octal(b: list[int], start: int, n: int, v: int) -> None:
+    """n-1 zero padded octal digits and a NUL (the caller checked octal_fits)."""
+    x: int = v
+    for i in range(n - 1):
+        b[start + n - 2 - i] = 48 + (x & 7)
+        x = x >> 3
+    b[start + n - 1] = 0
+
+
+def put_base256(b: list[int], start: int, n: int, v: int) -> None:
+    """GNU base-256 big-endian two's complement with the high bit of the first byte set."""
+    x: int = v
+    for i in range(n):
+        idx: int = start + n - 1 - i
+        if i < 8:
+            b[idx] = x & 255
+            x = x >> 8
+        elif v < 0:
+            b[idx] = 255
+        else:
+            b[idx] = 0
+    if v < 0:
+        b[start] = 255
+    else:
+        b[start] = b[start] | 128
+
+
+def put_numeric(b: list[int], start: int, n: int, v: int) -> None:
+    """Octal when it fits, base-256 otherwise."""
+    if octal_fits(n, v):
+        put_octal(b, start, n, v)
+    else:
+        put_base256(b, start, n, v)
+
+
+def put_bytes(b: list[int], start: int, n: int, data: list[int]) -> None:
+    """Copy at most n bytes (the rest of the field stays zero)."""
+    k: int = len(data)
+    if k > n:
+        k = n
+    for i in range(k):
+        b[start + i] = data[i]
+
+
+# ------------------------------------------------------------------ parsing ---
+
+def is_zero_block(b: list[int], off: int) -> bool:
+    """512 zero bytes."""
+    for i in range(BLOCK):
+        if b[off + i] != 0:
+            return False
+    return True
+
+
+def _field_str(b: list[int], start: int, n: int) -> str:
+    end: int = start
+    limit: int = start + n
+    while end < limit and b[end] != 0:
+        end += 1
+    return utf8_decode(b, start, end)
+
+
+def _starts(b: list[int], at: int, text: list[int]) -> bool:
+    for i in range(len(text)):
+        if b[at + i] != text[i]:
+            return False
+    return True
+
+
+def parse_header(b: list[int], off: int, e: TarEntry) -> None:
+    """Fill `e` from the 512-byte header block at b[off:off+512]; raises ValueError on a bad checksum or number."""
+    stored: int = parse_octal(b, off + 148, 8)
+    unsigned: int = 0
+    signed: int = 0
+    for i in range(BLOCK):
+        v: int = b[off + i]
+        if i >= 148 and i < 156:
+            v = 32
+        unsigned += v
+        if v >= 128:
+            signed += v - 256
+        else:
+            signed += v
+    if stored != unsigned and stored != signed:
+        raise ValueError("tar: invalid header checksum")
+    fmt: int = FORMAT_V7
+    if _starts(b, off + 257, [117, 115, 116, 97, 114, 0]) and b[off + 263] == 48 and b[off + 264] == 48:
+        fmt = FORMAT_USTAR
+    elif _starts(b, off + 257, [117, 115, 116, 97, 114, 32, 32, 0]):
+        fmt = FORMAT_GNU
+    e.format = fmt
+    e.name = _field_str(b, off, 100)
+    e.mode = parse_numeric(b, off + 100, 8)
+    e.uid = parse_numeric(b, off + 108, 8)
+    e.gid = parse_numeric(b, off + 116, 8)
+    e.size = parse_numeric(b, off + 124, 12)
+    e.mtime = parse_numeric(b, off + 136, 12)
+    e.typeflag = b[off + 156]
+    e.linkname = _field_str(b, off + 157, 100)
+    e.uname = ""
+    e.gname = ""
+    e.devmajor = 0
+    e.devminor = 0
+    if fmt != FORMAT_V7:
+        e.uname = _field_str(b, off + 265, 32)
+        e.gname = _field_str(b, off + 297, 32)
+        if e.typeflag == TYPE_CHAR or e.typeflag == TYPE_BLOCK:
+            e.devmajor = parse_numeric(b, off + 329, 8)
+            e.devminor = parse_numeric(b, off + 337, 8)
+    if fmt == FORMAT_USTAR:
+        prefix: str = _field_str(b, off + 345, 155)
+        if prefix != "":
+            e.name = prefix + "/" + e.name
+    if e.typeflag == TYPE_REGA:
+        if e.name.endswith("/"):
+            e.typeflag = TYPE_DIR
+        else:
+            e.typeflag = TYPE_REG
+    if e.size < 0:
+        raise ValueError("tar: negative size")
+
+
+# --------------------------------------------------------------- pax records ---
+
+def parse_pax(data: list[int], keys: list[str], values: list[str]) -> None:
+    """Parse `<len> <key>=<value>\\n` records; later records of one key replace earlier ones."""
+    i: int = 0
+    n: int = len(data)
+    while i < n:
+        j: int = i
+        length: int = 0
+        while j < n and data[j] >= 48 and data[j] <= 57:
+            length = length * 10 + (data[j] - 48)
+            if length > 1073741824:
+                raise ValueError("tar: invalid pax record length")
+            j += 1
+        if j == i or j >= n or data[j] != 32:
+            raise ValueError("tar: invalid pax record")
+        end: int = i + length
+        if end > n or end <= j + 1 or data[end - 1] != 10:
+            raise ValueError("tar: invalid pax record")
+        eq: int = j + 1
+        while eq < end - 1 and data[eq] != 61:
+            eq += 1
+        if eq >= end - 1 or eq == j + 1:
+            raise ValueError("tar: invalid pax record")
+        key: str = utf8_decode(data, j + 1, eq)
+        value: str = utf8_decode(data, eq + 1, end - 1)
+        found: bool = False
+        for k in range(len(keys)):
+            if keys[k] == key:
+                values[k] = value
+                found = True
+        if not found:
+            keys.append(key)
+            values.append(value)
+        i = end
+
+
+def pax_record(key: str, value: str) -> list[int]:
+    """One encoded pax record with its self-describing length."""
+    body: list[int] = [32]
+    body.extend(utf8_encode(key))
+    body.append(61)
+    body.extend(utf8_encode(value))
+    body.append(10)
+    digits: int = 1
+    while len(str(len(body) + digits)) != digits:
+        digits += 1
+    out: list[int] = utf8_encode(str(len(body) + digits))
+    out.extend(body)
+    return out
+
+
+def parse_pax_int(value: str) -> int:
+    """Integer seconds of a pax number such as `1234`, `-5` or `1234.5678` (fraction dropped toward minus infinity)."""
+    text: str = value
+    negative: bool = False
+    if text.startswith("-"):
+        negative = True
+        text = text[1:len(text)]
+    v: int = 0
+    frac: bool = False
+    nonzero_frac: bool = False
+    digits: int = 0
+    for ch in text:
+        c: int = ord(ch)
+        if c == 46 and not frac:
+            frac = True
+            continue
+        if c < 48 or c > 57:
+            raise ValueError("tar: invalid pax number")
+        digits += 1
+        if frac:
+            if c != 48:
+                nonzero_frac = True
+        else:
+            v = v * 10 + (c - 48)
+            if v > 1152921504606846975:
+                raise ValueError("tar: pax number overflow")
+    if digits == 0:
+        raise ValueError("tar: invalid pax number")
+    if negative:
+        v = -v
+        if nonzero_frac:
+            v -= 1
+    return v
+
+
+# ------------------------------------------------------------------ encoding ---
+
+def _split_name(nb: list[int]) -> int:
+    """Index of the `/` that splits a long ustar name into prefix and name, or -1 (Go's splitUSTARPath)."""
+    length: int = len(nb)
+    if length <= 100 or not is_ascii(nb):
+        return -1
+    if length > 156:
+        length = 156
+    elif nb[length - 1] == 47:
+        length -= 1
+    i: int = length - 1
+    while i >= 0 and nb[i] != 47:
+        i -= 1
+    nlen: int = len(nb) - i - 1
+    if i <= 0 or nlen > 100 or nlen == 0 or i > 155:
+        return -1
+    return i
+
+
+def _fits_ustar(e: TarEntry, nb: list[int], lb: list[int], ub: list[int], gb: list[int]) -> bool:
+    if len(nb) > 100 and _split_name(nb) < 0:
+        return False
+    if not is_ascii(nb) or not is_ascii(lb) or not is_ascii(ub) or not is_ascii(gb):
+        return False
+    if len(lb) > 100 or len(ub) > 32 or len(gb) > 32:
+        return False
+    if not octal_fits(8, e.mode) or not octal_fits(8, e.uid) or not octal_fits(8, e.gid):
+        return False
+    if not octal_fits(12, e.size) or not octal_fits(12, e.mtime):
+        return False
+    if not octal_fits(8, e.devmajor) or not octal_fits(8, e.devminor):
+        return False
+    return True
+
+
+def _build_block(name: list[int], prefix: list[int], e: TarEntry, size: int, typeflag: int, mtime: int, gnu: bool, link: list[int], ub: list[int], gb: list[int]) -> list[int]:
+    b: list[int] = [0] * BLOCK
+    put_bytes(b, 0, 100, name)
+    put_numeric(b, 100, 8, e.mode & 2097151)
+    if octal_fits(8, e.uid) or gnu:
+        put_numeric(b, 108, 8, e.uid)
+    else:
+        put_octal(b, 108, 8, 0)
+    if octal_fits(8, e.gid) or gnu:
+        put_numeric(b, 116, 8, e.gid)
+    else:
+        put_octal(b, 116, 8, 0)
+    put_numeric(b, 124, 12, size)
+    put_numeric(b, 136, 12, mtime)
+    b[156] = typeflag
+    put_bytes(b, 157, 100, link)
+    if gnu:
+        put_bytes(b, 257, 8, [117, 115, 116, 97, 114, 32, 32, 0])
+    else:
+        put_bytes(b, 257, 8, [117, 115, 116, 97, 114, 0, 48, 48])
+    put_bytes(b, 265, 32, ub)
+    put_bytes(b, 297, 32, gb)
+    put_numeric(b, 329, 8, e.devmajor)
+    put_numeric(b, 337, 8, e.devminor)
+    if not gnu:
+        put_bytes(b, 345, 155, prefix)
+    for i in range(8):
+        b[148 + i] = 32
+    total: int = 0
+    for i in range(BLOCK):
+        total += b[i]
+    x: int = total
+    for i in range(6):
+        b[153 - i] = 48 + (x & 7)
+        x = x >> 3
+    b[154] = 0
+    b[155] = 32
+    return b
+
+
+def _raw_entry(name: str, body: list[int], typeflag: int, gnu: bool, out: list[int]) -> None:
+    e: TarEntry = TarEntry()
+    e.mode = 420
+    nb: list[int] = utf8_encode(name)
+    out.extend(_build_block(nb, [], e, len(body), typeflag, 0, gnu, [], [], []))
+    out.extend(body)
+    rem: int = len(body) % BLOCK
+    if rem != 0:
+        out.extend([0] * (BLOCK - rem))
+
+
+def encode_header(e: TarEntry, fmt: int, out: list[int]) -> None:
+    """Append the header blocks of `e` (extension entries first) to `out`.
+
+    FORMAT_AUTO picks ustar when every field fits and pax otherwise. FORMAT_USTAR raises
+    ValueError when a field does not fit. FORMAT_PAX writes a `x` entry only for the fields that
+    need it plus the entry's own pax records. FORMAT_GNU uses `L` and `K` long entries and
+    base-256 numbers.
+    """
+    if "\0" in e.name or "\0" in e.linkname:
+        raise ValueError("tar: NUL in a name")
+    nb: list[int] = utf8_encode(e.name)
+    lb: list[int] = utf8_encode(e.linkname)
+    ub: list[int] = utf8_encode(e.uname)
+    gb: list[int] = utf8_encode(e.gname)
+    size: int = e.size
+    if not has_body(e.typeflag):
+        size = 0
+    if size < 0:
+        raise ValueError("tar: negative size")
+    use: int = fmt
+    if use == FORMAT_AUTO:
+        if len(e.pax_keys) == 0 and _fits_ustar(e, nb, lb, ub, gb):
+            use = FORMAT_USTAR
+        else:
+            use = FORMAT_PAX
+    if use == FORMAT_GNU:
+        if len(ub) > 32 or len(gb) > 32:
+            raise ValueError("tar: user or group name too long for GNU format")
+        if len(nb) > 100:
+            _raw_entry("././@LongLink", nb + [0], TYPE_GNU_LONGNAME, True, out)
+        if len(lb) > 100:
+            _raw_entry("././@LongLink", lb + [0], TYPE_GNU_LONGLINK, True, out)
+        out.extend(_build_block(nb, [], e, size, e.typeflag, e.mtime, True, lb, ub, gb))
+        return
+    if use == FORMAT_USTAR:
+        if len(e.pax_keys) != 0 or not _fits_ustar(e, nb, lb, ub, gb):
+            raise ValueError("tar: header does not fit in ustar format")
+        cut: int = _split_name(nb)
+        if cut >= 0:
+            out.extend(_build_block(nb[cut + 1:len(nb)], nb[0:cut], e, size, e.typeflag, e.mtime, False, lb, ub, gb))
+        else:
+            out.extend(_build_block(nb, [], e, size, e.typeflag, e.mtime, False, lb, ub, gb))
+        return
+    keys: list[str] = []
+    vals: list[str] = []
+    name_field: list[int] = nb
+    prefix_field: list[int] = []
+    if len(nb) > 100 or not is_ascii(nb):
+        cut2: int = _split_name(nb)
+        if cut2 >= 0:
+            name_field = nb[cut2 + 1:len(nb)]
+            prefix_field = nb[0:cut2]
+        else:
+            keys.append("path")
+            vals.append(e.name)
+            name_field = nb[0:100]
+    if len(lb) > 100 or not is_ascii(lb):
+        keys.append("linkpath")
+        vals.append(e.linkname)
+    if not octal_fits(12, size):
+        keys.append("size")
+        vals.append(str(size))
+    if not octal_fits(8, e.uid):
+        keys.append("uid")
+        vals.append(str(e.uid))
+    if not octal_fits(8, e.gid):
+        keys.append("gid")
+        vals.append(str(e.gid))
+    if len(ub) > 32 or not is_ascii(ub):
+        keys.append("uname")
+        vals.append(e.uname)
+    if len(gb) > 32 or not is_ascii(gb):
+        keys.append("gname")
+        vals.append(e.gname)
+    if not octal_fits(12, e.mtime):
+        keys.append("mtime")
+        vals.append(str(e.mtime))
+    for i in range(len(e.pax_keys)):
+        dup: bool = False
+        for k in range(len(keys)):
+            if keys[k] == e.pax_keys[i]:
+                dup = True
+        if not dup:
+            keys.append(e.pax_keys[i])
+            vals.append(e.pax_values[i])
+    if len(keys) > 0:
+        body: list[int] = []
+        for i in range(len(keys)):
+            body.extend(pax_record(keys[i], vals[i]))
+        base: list[int] = nb
+        slash: int = len(nb) - 1
+        while slash >= 0 and nb[slash] != 47:
+            slash -= 1
+        if slash >= 0 and slash < len(nb) - 1:
+            base = nb[slash + 1:len(nb)]
+        label: list[int] = utf8_encode("PaxHeaders.0/")
+        room: int = 100 - len(label)
+        if len(base) > room:
+            base = base[0:room]
+        label.extend(base)
+        xe: TarEntry = TarEntry()
+        out.extend(_build_block(label, [], xe, len(body), TYPE_XHEADER, 0, False, [], [], []))
+        out.extend(body)
+        rem: int = len(body) % BLOCK
+        if rem != 0:
+            out.extend([0] * (BLOCK - rem))
+    link_field: list[int] = lb[0:100]
+    uf: list[int] = ub[0:32]
+    gf: list[int] = gb[0:32]
+    out.extend(_build_block(name_field, prefix_field, e, size, e.typeflag, e.mtime, False, link_field, uf, gf))
+

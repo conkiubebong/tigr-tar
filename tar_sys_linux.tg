@@ -1,0 +1,144 @@
+"""Linux x86-64 file layer of tigr-tar: ranged reads and sequential writes through libc.
+
+Select it with a file named `tar_sys.tg` next to the program containing one line:
+
+    from tar_sys_linux import *
+
+Same eight functions as the Windows layer (`tar_sys.tg`). Handles are file descriptors; -1 means
+failure. Memory comes from libc calloc/free because `mem.alloc` crashes at run time on the
+Linux back end of DaoMai 0.2.4. Kept to the subset the Linux back end compiles: no module `global`, no virtual calls.
+"""
+
+import mem
+
+@extern("C", dll="libc.so.6", name="open")
+def _l_open(path: int, flags: i32, mode: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="calloc")
+def _l_calloc(n: int, size: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="free")
+def _l_free(p: int) -> None:
+    pass
+
+@extern("C", dll="libc.so.6", name="close")
+def _l_close(fd: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="pread")
+def _l_pread(fd: i32, buf: int, n: int, off: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="write")
+def _l_write(fd: i32, buf: int, n: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="lseek")
+def _l_lseek(fd: i32, off: int, whence: i32) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="mkdir")
+def _l_mkdir(path: int, mode: i32) -> i32:
+    pass
+
+SYS_NAME: str = "linux"
+_CHUNK: int = 65536
+
+
+def _open_path(path: str, flags: int, mode: int) -> int:
+    raw: list[u8] = path.encode_utf8z()
+    cell: int = _l_calloc(1, len(raw) + 1)
+    for i in range(len(raw)):
+        mem.write_u8(cell + i, int(raw[i]))
+    fd: int = int(_l_open(cell, i32(flags), i32(mode)))
+    _l_free(cell)
+    return fd
+
+
+def sys_open_read(path: str) -> int:
+    """Open an existing file for reading (O_RDONLY | O_CLOEXEC); the descriptor or -1."""
+    return _open_path(path, 524288, 0)
+
+
+def sys_create(path: str) -> int:
+    """Create or truncate a file for writing (O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); the descriptor or -1."""
+    return _open_path(path, 1 + 64 + 512 + 524288, 420)
+
+
+def sys_size(handle: int) -> int:
+    """Length of an open file in bytes, -1 on error."""
+    return _l_lseek(i32(handle), 0, i32(2))
+
+
+def sys_read_at(handle: int, offset: int, count: int) -> list[int]:
+    """Up to `count` bytes starting at `offset` (fewer at the end of the file, empty on error)."""
+    out: list[int] = []
+    if count <= 0:
+        return out
+    block: int = _l_calloc(1, _CHUNK)
+    pos: int = offset
+    left: int = count
+    while left > 0:
+        want: int = left
+        if want > _CHUNK:
+            want = _CHUNK
+        got: int = _l_pread(i32(handle), block, want, pos)
+        if got <= 0:
+            break
+        for i in range(got):
+            out.append(mem.read_u8(block + i))
+        left -= got
+        pos += got
+    _l_free(block)
+    return out
+
+
+def sys_write(handle: int, data: list[int]) -> bool:
+    """Append all of `data` at the current position."""
+    block: int = _l_calloc(1, _CHUNK)
+    at: int = 0
+    n: int = len(data)
+    good: bool = True
+    while good and at < n:
+        take: int = n - at
+        if take > _CHUNK:
+            take = _CHUNK
+        for i in range(take):
+            mem.write_u8(block + i, data[at + i])
+        put: int = _l_write(i32(handle), block, take)
+        if put != take:
+            good = False
+        at += take
+    _l_free(block)
+    return good
+
+
+def sys_mkdir(path: str) -> bool:
+    """Create one directory (the parent must exist); False when it fails, including when it exists."""
+    raw: list[u8] = path.encode_utf8z()
+    cell: int = _l_calloc(1, len(raw) + 1)
+    for i in range(len(raw)):
+        mem.write_u8(cell + i, int(raw[i]))
+    rc: int = int(_l_mkdir(cell, i32(493)))
+    _l_free(cell)
+    return rc == 0
+
+
+def sys_is_dir(path: str) -> bool:
+    """An existing directory (opens it with O_DIRECTORY)."""
+    fd: int = _open_path(path, 65536 + 524288, 0)
+    if fd < 0:
+        return False
+    _l_close(i32(fd))
+    return True
+
+
+def sys_close(handle: int) -> None:
+    """Close a descriptor from sys_open_read or sys_create."""
+    if handle >= 0:
+        _l_close(i32(handle))
+
+
+

@@ -1,0 +1,68 @@
+"""Throughput of tigr-tar on the real compiler: in-memory write and read, and the file layer.
+
+    bench                      (builds its own 16 MB of data; prints MB/s)
+"""
+
+import time
+from tar import TarWriter, TarReader, file_entry, EV_NEED, EV_DATA, EV_EOF
+from tar_file import TarFileWriter, TarFile, extract_file
+
+def main() -> None:
+    chunk: list[int] = []
+    for i in range(65536):
+        chunk.append((i * 7 + (i >> 8) * 13) & 255)
+    total: int = 0
+    t0: float = time.monotonic()
+    w: TarWriter = TarWriter()
+    parts: list[int] = []
+    for f in range(16):
+        w.begin(file_entry("dir/file" + str(f) + ".bin", 1048576))
+        for k in range(16):
+            w.write(chunk)
+            parts.extend(w.take())
+        w.end_entry()
+    parts.extend(w.finish())
+    t1: float = time.monotonic()
+    total = len(parts)
+    r: TarReader = TarReader()
+    got: int = 0
+    at: int = 0
+    done: bool = False
+    while not done:
+        if at < total:
+            n: int = 65536
+            if at + n > total:
+                n = total - at
+            r.feed(parts[at:at + n])
+            at += n
+        more: bool = True
+        while more:
+            ev: int = r.poll()
+            if ev == EV_DATA:
+                got += len(r.data)
+            elif ev == EV_NEED:
+                more = False
+            elif ev == EV_EOF:
+                more = False
+                done = True
+    t2: float = time.monotonic()
+    ww: TarFileWriter = TarFileWriter("bench.tar", -1)
+    for f in range(16):
+        ww.begin(file_entry("f" + str(f), 1048576))
+        for k in range(16):
+            ww.write(chunk)
+        ww.end_entry()
+    ww.close()
+    t3: float = time.monotonic()
+    tf: TarFile = TarFile("bench.tar")
+    n_entries: int = len(tf.entries)
+    tf.close()
+    t4: float = time.monotonic()
+    ex = extract_file("bench.tar", "bench_out", True, 1)
+    t5: float = time.monotonic()
+    mb: float = float(got) / 1000000.0
+    print("archive bytes", total, "entries", n_entries, "extracted files", ex.files)
+    print("memory write MBps", mb / (t1 - t0), "memory read MBps", mb / (t2 - t1))
+    print("file write MBps", mb / (t3 - t2), "index of 16 entries seconds", t4 - t3, "extract MBps", mb / (t5 - t4))
+
+main()

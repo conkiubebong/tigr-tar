@@ -1,0 +1,428 @@
+"""Files on disk: indexed random access, streaming extraction and writing, gzip wrapping.
+
+Needs the `tar_sys` module (Windows by default; a Linux program supplies its own one-line
+`tar_sys.tg` with `from tar_sys_linux import *`). Nothing here loads a whole archive:
+TarFile reads one header at a time and one body range at a time, Extractor and the writers move
+64 KiB pieces.
+"""
+
+from compression_stream import GzipDecoder, GzipEncoder, gzip_decoder, gzip_encoder
+from tar._header import (
+    BLOCK, TarEntry, TYPE_XGLOBAL, TYPE_DIR, file_entry, dir_entry, has_body,
+)
+from tar._reader import TarReader, EV_NEED, EV_ENTRY, EV_DATA, EV_END, EV_EOF
+from tar._safe import clean_components, enclosed_name, link_is_safe
+from tar._writer import TarWriter
+from tar_sys import (
+    SYS_NAME, sys_open_read, sys_create, sys_size, sys_read_at, sys_write, sys_close, sys_mkdir,
+    sys_is_dir,
+)
+
+_PIECE: int = 65536
+_BIG: int = 1099511627776
+
+
+def is_gzip(head: list[int]) -> bool:
+    """The bytes start with the gzip magic 1f 8b."""
+    return len(head) >= 2 and head[0] == 31 and head[1] == 139
+
+
+class TarFile:
+    """An uncompressed archive on disk with an index of its entries.
+
+    `entries` lists the members in archive order (pax and GNU long names applied, global pax
+    headers left out); `entries[i].data_offset` is where the body starts. Only the headers are read
+    when the file is opened.
+    """
+
+    path: str
+    handle: int
+    size: int
+    entries: list[TarEntry]
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.entries = []
+        self.size = 0
+        self.handle = sys_open_read(path)
+        if self.handle == -1:
+            raise ValueError("tar: cannot open " + path)
+        self.size = sys_size(self.handle)
+        if self.size < 0:
+            sys_close(self.handle)
+            raise ValueError("tar: cannot read the size of " + path)
+        self._scan()
+
+    def _scan(self) -> None:
+        r: TarReader = TarReader()
+        off: int = 0
+        while True:
+            ev: int = r.poll()
+            if ev == EV_NEED:
+                if off >= self.size:
+                    r.finish()
+                    break
+                n: int = BLOCK
+                if self.size - off < n:
+                    n = self.size - off
+                got: list[int] = sys_read_at(self.handle, off, n)
+                if len(got) != n:
+                    raise ValueError("tar: read error in " + self.path)
+                r.feed(got)
+                off += n
+            elif ev == EV_ENTRY:
+                if r.entry.typeflag != TYPE_XGLOBAL:
+                    e: TarEntry = r.entry
+                    e.data_offset = off
+                    padded: int = e.size + (BLOCK - e.size % BLOCK) % BLOCK
+                    if off + e.size > self.size:
+                        raise ValueError("tar: entry " + e.name + " is cut short")
+                    r.skip_body()
+                    off += padded
+                    self.entries.append(e)
+            elif ev == EV_EOF:
+                break
+
+    def find(self, name: str) -> int:
+        """Index of the last entry with this exact name (later entries replace earlier ones), or -1."""
+        i: int = len(self.entries) - 1
+        while i >= 0:
+            if self.entries[i].name == name:
+                return i
+            i -= 1
+        return -1
+
+    def read_range(self, index: int, offset: int, count: int) -> list[int]:
+        """Up to `count` body bytes of entry `index` starting at `offset` (fewer at the end of the body)."""
+        e: TarEntry = self.entries[index]
+        if offset < 0 or count < 0:
+            raise ValueError("tar: bad range")
+        if offset >= e.size:
+            return []
+        n: int = count
+        if n > e.size - offset:
+            n = e.size - offset
+        return sys_read_at(self.handle, e.data_offset + offset, n)
+
+    def read(self, index: int, max_size: int) -> list[int]:
+        """The whole body of entry `index`; ValueError when it is larger than `max_size`."""
+        e: TarEntry = self.entries[index]
+        if e.size > max_size:
+            raise ValueError("tar: " + e.name + " is too large")
+        out: list[int] = self.read_range(index, 0, e.size)
+        if len(out) != e.size:
+            raise ValueError("tar: " + e.name + " is cut short")
+        return out
+
+    def close(self) -> None:
+        """Close the file (safe to call twice)."""
+        if self.handle != -1:
+            sys_close(self.handle)
+            self.handle = -1
+
+
+def make_dirs(path: str) -> bool:
+    """Create `path` and any missing parents; True when it exists afterwards."""
+    if path == "" or sys_is_dir(path):
+        return True
+    cut: int = len(path) - 1
+    while cut > 0 and path[cut] != "/" and path[cut] != "\\":
+        cut -= 1
+    if cut > 0:
+        parent: str = path[0:cut]
+        if not parent.endswith(":"):
+            if not make_dirs(parent):
+                return False
+    if sys_mkdir(path):
+        return True
+    return sys_is_dir(path)
+
+
+def _windows_unsafe(rel: str) -> bool:
+    if SYS_NAME != "windows":
+        return False
+    return ":" in rel
+
+
+class Extractor:
+    """Writes the members of a tar stream below `dest`, never outside it.
+
+    Only regular files and directories are created. Links, devices and fifos are not created
+    (a link can redirect later writes outside `dest`); they are listed in `skipped`. A member
+    whose name is absolute, has a drive letter, contains NUL or climbs out with `..` raises
+    ValueError when `strict` is true and is listed in `skipped` otherwise. Existing files are
+    overwritten. `dest` itself is created when missing.
+    """
+
+    dest: str
+    strict: bool
+    reader: TarReader
+    handle: int
+    files: int
+    dirs: int
+    bytes_written: int
+    skipped: list[str]
+
+    def __init__(self, dest: str, strict: bool) -> None:
+        self.dest = dest
+        self.strict = strict
+        self.reader = TarReader()
+        self.handle = -1
+        self.files = 0
+        self.dirs = 0
+        self.bytes_written = 0
+        self.skipped = []
+        if not make_dirs(dest):
+            raise ValueError("tar: cannot create " + dest)
+
+    def _target(self, name: str) -> str:
+        rel: str = enclosed_name(name)
+        if rel == "" or _windows_unsafe(rel):
+            if self.strict:
+                raise ValueError("tar: unsafe path in archive: " + name)
+            self.skipped.append(name + ": unsafe path")
+            return ""
+        if rel == ".":
+            return self.dest
+        if self.dest.endswith("/") or self.dest.endswith("\\"):
+            return self.dest + rel
+        return self.dest + "/" + rel
+
+    def _entry(self, e: TarEntry) -> None:
+        if e.typeflag == TYPE_XGLOBAL:
+            return
+        if e.is_dir():
+            t: str = self._target(e.name)
+            if t != "":
+                if not make_dirs(t):
+                    raise ValueError("tar: cannot create directory " + t)
+                self.dirs += 1
+            return
+        if e.is_regular():
+            t2: str = self._target(e.name)
+            if t2 == "":
+                return
+            cut: int = len(t2) - 1
+            while cut > 0 and t2[cut] != "/" and t2[cut] != "\\":
+                cut -= 1
+            if cut > 0 and not make_dirs(t2[0:cut]):
+                raise ValueError("tar: cannot create directory for " + t2)
+            self.handle = sys_create(t2)
+            if self.handle == -1:
+                raise ValueError("tar: cannot create " + t2)
+            self.files += 1
+            return
+        reason: str = "not extracted"
+        if e.is_symlink():
+            reason = "symbolic link not extracted"
+            if not link_is_safe(e.name, e.linkname, False):
+                reason = "symbolic link escapes the destination, not extracted"
+        elif e.is_hardlink():
+            reason = "hard link not extracted"
+            if not link_is_safe(e.name, e.linkname, True):
+                reason = "hard link escapes the destination, not extracted"
+        self.skipped.append(e.name + ": " + reason)
+
+    def feed(self, chunk: list[int]) -> None:
+        """Add archive bytes; completed members appear on disk."""
+        self.reader.feed(chunk)
+        while True:
+            ev: int = self.reader.poll()
+            if ev == EV_NEED or ev == EV_EOF:
+                return
+            if ev == EV_ENTRY:
+                self._entry(self.reader.entry)
+            elif ev == EV_DATA:
+                if self.handle != -1:
+                    if not sys_write(self.handle, self.reader.data):
+                        raise ValueError("tar: write failed")
+                    self.bytes_written += len(self.reader.data)
+            elif ev == EV_END:
+                if self.handle != -1:
+                    sys_close(self.handle)
+                    self.handle = -1
+
+    def finish(self) -> None:
+        """End of input; raises ValueError when the archive is truncated."""
+        if self.handle != -1:
+            sys_close(self.handle)
+            self.handle = -1
+        self.reader.finish()
+
+
+def _pump(src: int, size: int, dec: GzipDecoder, gz: bool, ex: Extractor) -> None:
+    off: int = 0
+    while off < size:
+        n: int = _PIECE * 4
+        if size - off < n:
+            n = size - off
+        got: list[int] = sys_read_at(src, off, n)
+        if len(got) != n:
+            raise ValueError("tar: read error")
+        off += n
+        if gz:
+            ex.feed(dec.feed(got))
+        else:
+            ex.feed(got)
+    if gz:
+        dec.finish()
+
+
+def extract_file(path: str, dest: str, strict: bool, max_output: int) -> Extractor:
+    """Extract a .tar or .tar.gz file (detected by its magic) below `dest`; returns the Extractor with its counts.
+
+    `max_output` caps the decompressed size of a gzip archive (ignored for plain tar).
+    """
+    src: int = sys_open_read(path)
+    if src == -1:
+        raise ValueError("tar: cannot open " + path)
+    size: int = sys_size(src)
+    head: list[int] = sys_read_at(src, 0, 2)
+    gz: bool = is_gzip(head)
+    dec: GzipDecoder = gzip_decoder(max_output, True)
+    ex: Extractor = Extractor(dest, strict)
+    _pump(src, size, dec, gz, ex)
+    ex.finish()
+    sys_close(src)
+    return ex
+
+
+def list_file(path: str, max_output: int) -> list[TarEntry]:
+    """Entries of a .tar or .tar.gz file; plain tar is indexed without reading bodies, gzip is streamed and discarded."""
+    src: int = sys_open_read(path)
+    if src == -1:
+        raise ValueError("tar: cannot open " + path)
+    head: list[int] = sys_read_at(src, 0, 2)
+    gz: bool = is_gzip(head)
+    if not gz:
+        sys_close(src)
+        tf: TarFile = TarFile(path)
+        out: list[TarEntry] = tf.entries
+        tf.close()
+        return out
+    size: int = sys_size(src)
+    dec: GzipDecoder = gzip_decoder(max_output, True)
+    r: TarReader = TarReader()
+    result: list[TarEntry] = []
+    off: int = 0
+    while off < size:
+        n: int = _PIECE * 4
+        if size - off < n:
+            n = size - off
+        got: list[int] = sys_read_at(src, off, n)
+        off += n
+        r.feed(dec.feed(got))
+        more: bool = True
+        while more:
+            ev: int = r.poll()
+            if ev == EV_ENTRY:
+                if r.entry.typeflag != TYPE_XGLOBAL:
+                    result.append(r.entry)
+            elif ev == EV_NEED or ev == EV_EOF:
+                more = False
+    dec.finish()
+    r.finish()
+    sys_close(src)
+    return result
+
+
+class TarFileWriter:
+    """Writes a .tar (or .tar.gz when `gzip_level` >= 0) file member by member.
+
+    Output goes to disk in pieces, so memory stays small however big the members are.
+    """
+
+    handle: int
+    tar: TarWriter
+    enc: GzipEncoder
+    gz: bool
+    closed: bool
+
+    def __init__(self, path: str, gzip_level: int) -> None:
+        self.tar = TarWriter()
+        self.enc = gzip_encoder(6)
+        self.gz = gzip_level >= 0
+        if self.gz:
+            self.enc = gzip_encoder(gzip_level)
+        self.closed = False
+        self.handle = sys_create(path)
+        if self.handle == -1:
+            raise ValueError("tar: cannot create " + path)
+
+    def set_format(self, fmt: int) -> None:
+        """FORMAT_AUTO, FORMAT_USTAR, FORMAT_PAX or FORMAT_GNU for later entries."""
+        self.tar.set_format(fmt)
+
+    def _flush(self, force: bool) -> None:
+        if self.tar.pending() < _PIECE and not force:
+            return
+        self._emit(self.tar.take())
+
+    def _emit(self, raw: list[int]) -> None:
+        data: list[int] = raw
+        if len(data) == 0:
+            return
+        if self.gz:
+            data = self.enc.feed(data)
+        if len(data) > 0 and not sys_write(self.handle, data):
+            raise ValueError("tar: write failed")
+
+    def begin(self, e: TarEntry) -> None:
+        """Start a member of `e.size` body bytes."""
+        self.tar.begin(e)
+
+    def write(self, data: list[int]) -> None:
+        """Body bytes of the current member."""
+        self.tar.write(data)
+        self._flush(False)
+
+    def end_entry(self) -> None:
+        """Finish the current member."""
+        self.tar.end_entry()
+        self._flush(False)
+
+    def add(self, e: TarEntry, body: list[int]) -> None:
+        """A whole member from memory."""
+        self.tar.add(e, body)
+        self._flush(False)
+
+    def add_dir(self, name: str) -> None:
+        """A directory member."""
+        self.tar.add_dir(name)
+        self._flush(False)
+
+    def add_path(self, arc_name: str, disk_path: str) -> None:
+        """Copy a file from disk into the archive as `arc_name`, streaming it in pieces."""
+        src: int = sys_open_read(disk_path)
+        if src == -1:
+            raise ValueError("tar: cannot open " + disk_path)
+        size: int = sys_size(src)
+        self.tar.begin(file_entry(arc_name, size))
+        off: int = 0
+        while off < size:
+            n: int = _PIECE
+            if size - off < n:
+                n = size - off
+            got: list[int] = sys_read_at(src, off, n)
+            if len(got) != n:
+                sys_close(src)
+                raise ValueError("tar: read error in " + disk_path)
+            self.tar.write(got)
+            off += n
+            self._flush(False)
+        sys_close(src)
+        self.tar.end_entry()
+        self._flush(False)
+
+    def close(self) -> None:
+        """Write the trailer, finish the gzip member and close the file."""
+        if self.closed:
+            return
+        self.closed = True
+        self._emit(self.tar.finish())
+        if self.gz:
+            tail: list[int] = self.enc.finish()
+            if not sys_write(self.handle, tail):
+                raise ValueError("tar: write failed")
+        sys_close(self.handle)
+

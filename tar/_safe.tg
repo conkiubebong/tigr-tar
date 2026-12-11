@@ -1,0 +1,96 @@
+"""Path safety for archive member names (zip-slip and link escapes).
+
+The rules are lexical, so they behave the same on every host. Both `/` and `\\` count as
+separators because an archive made on Unix may be extracted on Windows.
+"""
+
+
+def _is_drive(piece: str) -> bool:
+    if len(piece) < 2:
+        return False
+    c: int = ord(piece[0])
+    letter: bool = (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+    return letter and piece[1] == ":"
+
+
+def clean_components(name: str) -> list[str]:
+    """Components of a relative path with `.` and empty pieces dropped and `..` applied.
+
+    Returns an empty list when the name is unsafe (NUL, absolute, drive letter, or `..` climbing
+    above the root) and the one-element list ["."] when the name denotes the root itself.
+    """
+    out: list[str] = []
+    if name == "" or "\0" in name:
+        return out
+    text: str = name.replace("\\", "/")
+    if text.startswith("/") or _is_drive(text):
+        return out
+    parts: list[str] = []
+    for piece in text.split("/"):
+        if piece == "" or piece == ".":
+            continue
+        if piece == "..":
+            if len(parts) == 0:
+                return out
+            parts.pop()
+        else:
+            parts.append(piece)
+    if len(parts) == 0:
+        out.append(".")
+        return out
+    return parts
+
+
+def enclosed_name(name: str) -> str:
+    """The cleaned relative name (`a/b`, or `.` for the root), or "" when it would escape the folder."""
+    parts: list[str] = clean_components(name)
+    if len(parts) == 0:
+        return ""
+    return "/".join(parts)
+
+
+def safe_join(base: str, name: str) -> str:
+    """`base` + "/" + the enclosed name, or "" when the name is unsafe. `base` is used as given."""
+    rel: str = enclosed_name(name)
+    if rel == "":
+        return ""
+    if rel == ".":
+        return base
+    if base == "":
+        return rel
+    if base.endswith("/") or base.endswith("\\"):
+        return base + rel
+    return base + "/" + rel
+
+
+def link_is_safe(entry_name: str, linkname: str, hard: bool) -> bool:
+    """Whether a link entry stays inside the archive root once extracted.
+
+    A hard link target is an archive member name and must itself be enclosed. A symbolic link
+    target is relative to the folder of the entry: absolute targets and targets that climb above
+    the root are refused.
+    """
+    if linkname == "" or "\0" in linkname:
+        return False
+    if hard:
+        return enclosed_name(linkname) != ""
+    here: list[str] = clean_components(entry_name)
+    if len(here) == 0:
+        return False
+    if len(here) == 1 and here[0] == ".":
+        return False
+    base: list[str] = here[:len(here) - 1]
+    text: str = linkname.replace("\\", "/")
+    if text.startswith("/") or _is_drive(text):
+        return False
+    depth: int = len(base)
+    for piece in text.split("/"):
+        if piece == "" or piece == ".":
+            continue
+        if piece == "..":
+            depth -= 1
+            if depth < 0:
+                return False
+        else:
+            depth += 1
+    return True

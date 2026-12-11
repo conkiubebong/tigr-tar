@@ -1,0 +1,197 @@
+"""Golden helper for tigr-tar, the Tigr side of the comparison with Go and Rust.
+
+    golden_tool write SPEC OUTDIR   writes tigr-ustar.tar tigr-pax.tar tigr-gnu.tar tigr-auto.tar
+                                    tigr-pax.tar.gz with an .expected listing next to each
+    golden_tool list ARCHIVE OUT    writes the canonical listing of a .tar or .tar.gz
+
+The listing is one line per member: type, name, size, mode, uid, gid, uname, gname, mtime,
+linkname, CRC-32 of the body, separated by tabs, UTF-8, LF. Go and Rust helpers write the same
+format, so equal listings mean equal reading.
+"""
+
+import fs
+import sys
+from compression_checks import crc32_range
+from tar import (
+    TarEntry, TarReader, GzipTarReader, FORMAT_AUTO, FORMAT_USTAR, FORMAT_PAX, FORMAT_GNU,
+    TYPE_REG, TYPE_DIR, TYPE_SYMLINK, TYPE_LINK, TYPE_XGLOBAL, EV_NEED, EV_ENTRY, EV_DATA,
+    EV_END, EV_EOF, utf8_encode, utf8_decode, file_entry,
+)
+from tar_file import TarFileWriter
+
+
+def parse_int(s: str, base: int) -> int:
+    neg: bool = False
+    v: int = 0
+    first: bool = True
+    for ch in s:
+        if first and ch == "-":
+            neg = True
+        else:
+            c: int = ord(ch)
+            v = v * base + (c - 48)
+        first = False
+    if neg:
+        return -v
+    return v
+
+
+def body_bytes(length: int, seed: int) -> list[int]:
+    out: list[int] = []
+    for i in range(length):
+        out.append((seed * 131 + i * 7 + (i >> 8) * 13) & 255)
+    return out
+
+
+def hex8(v: int) -> str:
+    digits: str = "0123456789abcdef"
+    out: list[str] = []
+    for i in range(8):
+        out.append(digits[(v >> (28 - 4 * i)) & 15])
+    return "".join(out)
+
+
+def dash(s: str) -> str:
+    if s == "-":
+        return ""
+    return s
+
+
+def line_of(kind: int, name: str, size: int, mode: int, uid: int, gid: int, uname: str, gname: str, mtime: int, link: str, crc: int) -> str:
+    return chr(kind) + "\t" + name + "\t" + str(size) + "\t" + str(mode) + "\t" + str(uid) + "\t" + str(gid) + "\t" + uname + "\t" + gname + "\t" + str(mtime) + "\t" + link + "\t" + hex8(crc) + "\n"
+
+
+def write_text(path: str, text: str) -> None:
+    fs.write_bytes(path, utf8_encode(text))
+
+
+def spec_rows(path: str) -> list[list[str]]:
+    raw: list[int] = fs.read_bytes(path)
+    text: str = utf8_decode(raw, 0, len(raw))
+    rows: list[list[str]] = []
+    for line in text.split("\n"):
+        if line == "" or line.startswith("#"):
+            continue
+        rows.append(line.split("\t"))
+    return rows
+
+
+def row_entry(p: list[str]) -> TarEntry:
+    e: TarEntry = TarEntry()
+    kind: str = p[1]
+    e.name = p[2]
+    e.mode = parse_int(p[3], 8)
+    e.uid = parse_int(p[4], 10)
+    e.gid = parse_int(p[5], 10)
+    e.uname = dash(p[6])
+    e.gname = dash(p[7])
+    e.mtime = parse_int(p[8], 10)
+    e.linkname = dash(p[9])
+    if kind == "f":
+        e.typeflag = TYPE_REG
+        e.size = parse_int(p[10], 10)
+    elif kind == "d":
+        e.typeflag = TYPE_DIR
+    elif kind == "s":
+        e.typeflag = TYPE_SYMLINK
+    else:
+        e.typeflag = TYPE_LINK
+    return e
+
+
+def write_one(rows: list[list[str]], letter: str, fmt: int, gz_level: int, path: str) -> None:
+    w: TarFileWriter = TarFileWriter(path, gz_level)
+    w.set_format(fmt)
+    expected: list[str] = []
+    for p in rows:
+        if letter != "" and letter not in p[0]:
+            continue
+        e: TarEntry = row_entry(p)
+        data: list[int] = []
+        if p[1] == "f":
+            data = body_bytes(parse_int(p[10], 10), parse_int(p[11], 10))
+        w.add(e, data)
+        expected.append(line_of(e.typeflag, e.name, e.size, e.mode, e.uid, e.gid, e.uname, e.gname, e.mtime, e.linkname, crc32_range(0, data, 0, len(data))))
+    w.close()
+    write_text(path + ".expected", "".join(expected))
+
+
+def listing_of(path: str) -> str:
+    raw: list[int] = fs.read_bytes(path)
+    gz: bool = len(raw) >= 2 and raw[0] == 31 and raw[1] == 139
+    plain: TarReader = TarReader()
+    packed: GzipTarReader = GzipTarReader(1099511627776)
+    out: list[str] = []
+    crc: int = 0
+    # feed in uneven chunks so every boundary case of the streaming reader is exercised
+    at: int = 0
+    step: int = 1021
+    done: bool = False
+    while not done:
+        if at < len(raw):
+            take: int = step
+            if at + take > len(raw):
+                take = len(raw) - at
+            if gz:
+                packed.feed(raw[at:at + take])
+            else:
+                plain.feed(raw[at:at + take])
+            at += take
+        else:
+            if gz:
+                packed.finish()
+            else:
+                plain.finish()
+            done = True
+        more: bool = True
+        while more:
+            ev: int = 0
+            if gz:
+                ev = packed.poll()
+            else:
+                ev = plain.poll()
+            r: TarReader = plain
+            if gz:
+                r = packed.reader
+            if ev == EV_ENTRY:
+                crc = 0
+            elif ev == EV_DATA:
+                crc = crc32_range(crc, r.data, 0, len(r.data))
+            elif ev == EV_END:
+                e: TarEntry = r.entry
+                if e.typeflag != TYPE_XGLOBAL:
+                    out.append(line_of(e.typeflag, e.name, e.size, e.mode, e.uid, e.gid, e.uname, e.gname, e.mtime, e.linkname, crc))
+            elif ev == EV_EOF:
+                more = False
+                done = True
+            else:
+                more = False
+    return "".join(out)
+
+
+def main() -> int:
+    args: list[str] = sys.argv
+    n: int = len(args)
+    if n < 3:
+        print("usage: golden_tool write SPEC OUTDIR | list ARCHIVE OUT")
+        return 2
+    cmd: str = args[n - 3]
+    a: str = args[n - 2]
+    b: str = args[n - 1]
+    if cmd == "list":
+        write_text(b, listing_of(a))
+        return 0
+    if cmd == "write":
+        rows: list[list[str]] = spec_rows(a)
+        write_one(rows, "u", FORMAT_USTAR, -1, b + "/tigr-ustar.tar")
+        write_one(rows, "p", FORMAT_PAX, -1, b + "/tigr-pax.tar")
+        write_one(rows, "g", FORMAT_GNU, -1, b + "/tigr-gnu.tar")
+        write_one(rows, "", FORMAT_AUTO, -1, b + "/tigr-auto.tar")
+        write_one(rows, "p", FORMAT_PAX, 6, b + "/tigr-pax.tar.gz")
+        return 0
+    print("unknown command " + cmd)
+    return 2
+
+
+sys.exit(main())
+

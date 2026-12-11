@@ -1,0 +1,18 @@
+"""tigr-tar: tar archives (ustar, pax, GNU), streaming reader and writer, gzip wrapping, path safety.
+
+See README.md. The file-backed layer lives in `tar._file` and needs the `tar_sys` module.
+"""
+
+from tar._text import utf8_encode, utf8_decode
+from tar._safe import clean_components, enclosed_name, safe_join, link_is_safe
+from tar._header import (
+    BLOCK, FORMAT_AUTO, FORMAT_USTAR, FORMAT_PAX, FORMAT_GNU, FORMAT_V7,
+    TYPE_REGA, TYPE_REG, TYPE_LINK, TYPE_SYMLINK, TYPE_CHAR, TYPE_BLOCK, TYPE_DIR, TYPE_FIFO,
+    TYPE_CONT, TYPE_XGLOBAL, TYPE_XHEADER, TYPE_GNU_LONGLINK, TYPE_GNU_LONGNAME, TYPE_GNU_SPARSE,
+    TarEntry, file_entry, dir_entry, symlink_entry, hardlink_entry, has_body, encode_header,
+)
+from tar._reader import TarReader, read_all, EV_NEED, EV_ENTRY, EV_DATA, EV_END, EV_EOF
+from tar._writer import TarWriter
+
+VERSION: str = "0.1.0"
+from tar._gzip import GzipTarReader, GzipTarWriter, gzip_tar, gunzip_tar

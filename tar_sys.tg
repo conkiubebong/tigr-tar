@@ -1,0 +1,137 @@
+"""Windows file layer of tigr-tar: ranged reads and sequential writes through kernel32.
+
+This is the default `tar_sys` module. A Linux program puts a one-line file named `tar_sys.tg`
+next to its sources (local files win over installed modules):
+
+    from tar_sys_linux import *
+
+The compiler cannot pick code by target (no `sys.platform`, no conditional import), so the
+two layers expose the same eight functions and everything else in tigr-tar is platform neutral.
+Handles are plain ints; -1 means failure. Data is `list[int]` with values 0..255.
+"""
+
+import mem
+
+@extern("C", dll="kernel32.dll")
+def CreateFileW(name: list[u16], access: u32, share: u32, sec: int, disp: u32, flags: u32, templ: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def ReadFile(file: int, buffer: int, count: u32, read_count: int, overlapped: int) -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def WriteFile(h: int, buf: int, n: u32, written: int, ov: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def CloseHandle(h: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetFileSizeEx(file: int, size: int) -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def SetFilePointerEx(handle: int, distance: int, new_position: int, method: u32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def CreateDirectoryW(path: list[u16], attributes: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetFileAttributesW(name: list[u16]) -> u32:
+    pass
+
+SYS_NAME: str = "windows"
+_CHUNK: int = 65536
+
+
+def sys_open_read(path: str) -> int:
+    """Open an existing file for reading; the handle or -1."""
+    name: list[u16] = path.encode_utf16z()
+    return CreateFileW(name, u32(2147483648), u32(7), 0, u32(3), u32(128), 0)
+
+
+def sys_create(path: str) -> int:
+    """Create or truncate a file for writing; the handle or -1."""
+    name: list[u16] = path.encode_utf16z()
+    return CreateFileW(name, u32(1073741824), u32(1), 0, u32(2), u32(128), 0)
+
+
+def sys_size(handle: int) -> int:
+    """Length of an open file in bytes, -1 on error."""
+    cell: int = mem.alloc(8)
+    ok: int = int(GetFileSizeEx(handle, cell))
+    n: int = mem.read_i64(cell)
+    mem.free(cell)
+    if ok == 0:
+        return -1
+    return n
+
+
+def sys_read_at(handle: int, offset: int, count: int) -> list[int]:
+    """Up to `count` bytes starting at `offset` (fewer at the end of the file, empty on error)."""
+    out: list[int] = []
+    if count <= 0:
+        return out
+    if int(SetFilePointerEx(handle, offset, 0, u32(0))) == 0:
+        return out
+    block: int = mem.alloc(_CHUNK + 8)
+    done: int = block + _CHUNK
+    left: int = count
+    while left > 0:
+        want: int = left
+        if want > _CHUNK:
+            want = _CHUNK
+        ok: int = int(ReadFile(handle, block, u32(want), done, 0))
+        got: int = mem.read_u32(done)
+        if ok == 0 or got == 0:
+            break
+        for i in range(got):
+            out.append(mem.read_u8(block + i))
+        left -= got
+    mem.free(block)
+    return out
+
+
+def sys_write(handle: int, data: list[int]) -> bool:
+    """Append all of `data` at the current position."""
+    block: int = mem.alloc(_CHUNK + 8)
+    done: int = block + _CHUNK
+    at: int = 0
+    n: int = len(data)
+    good: bool = True
+    while good and at < n:
+        take: int = n - at
+        if take > _CHUNK:
+            take = _CHUNK
+        for i in range(take):
+            mem.write_u8(block + i, data[at + i])
+        ok: int = int(WriteFile(handle, block, u32(take), done, 0))
+        if ok == 0 or mem.read_u32(done) != take:
+            good = False
+        at += take
+    mem.free(block)
+    return good
+
+
+def sys_mkdir(path: str) -> bool:
+    """Create one directory (the parent must exist); False when it fails, including when it exists."""
+    name: list[u16] = path.encode_utf16z()
+    return int(CreateDirectoryW(name, 0)) != 0
+
+
+def sys_is_dir(path: str) -> bool:
+    """An existing directory."""
+    name: list[u16] = path.encode_utf16z()
+    a: int = int(GetFileAttributesW(name))
+    return a != 4294967295 and (a & 16) != 0
+
+
+def sys_close(handle: int) -> None:
+    """Close a handle from sys_open_read or sys_create."""
+    if handle != -1:
+        CloseHandle(handle)
+

@@ -1,0 +1,118 @@
+"""Sans-IO tar writer: call begin / write / end_entry per member and take() the bytes.
+
+    w = TarWriter()
+    w.begin(file_entry("dir/a.txt", 5))
+    w.write([104, 101, 108, 108, 111])
+    w.end_entry()
+    w.add_dir("dir2")                       # whole entries in one call
+    archive: list[int] = w.finish()         # trailer included, returns every byte not yet taken
+
+Call take() between members (or even between write() calls) to stream the output out and keep
+memory bounded. FORMAT_AUTO (the default) writes ustar when every field fits and pax otherwise.
+"""
+
+from tar._header import (
+    BLOCK, FORMAT_AUTO, TarEntry, encode_header, file_entry, dir_entry, symlink_entry,
+    hardlink_entry, has_body,
+)
+
+
+class TarWriter:
+    """Incremental tar encoder."""
+
+    out: list[int]
+    format: int
+    owed: int
+    padding: int
+    open_entry: bool
+    closed: bool
+
+    def __init__(self) -> None:
+        self.out = []
+        self.format = FORMAT_AUTO
+        self.owed = 0
+        self.padding = 0
+        self.open_entry = False
+        self.closed = False
+
+    def set_format(self, fmt: int) -> None:
+        """FORMAT_AUTO, FORMAT_USTAR, FORMAT_PAX or FORMAT_GNU for the entries that follow."""
+        self.format = fmt
+
+    def begin(self, e: TarEntry) -> None:
+        """Start a member; exactly `e.size` body bytes must follow (none for links, directories and devices)."""
+        if self.closed:
+            raise ValueError("tar: writer is finished")
+        if self.open_entry:
+            raise ValueError("tar: previous entry is not complete")
+        encode_header(e, self.format, self.out)
+        n: int = e.size
+        if not has_body(e.typeflag):
+            n = 0
+        self.owed = n
+        self.padding = (BLOCK - n % BLOCK) % BLOCK
+        self.open_entry = True
+
+    def write(self, data: list[int]) -> None:
+        """Body bytes of the current member."""
+        if not self.open_entry:
+            raise ValueError("tar: no entry is open")
+        if len(data) > self.owed:
+            raise ValueError("tar: more data than the entry size")
+        self.out.extend(data)
+        self.owed -= len(data)
+
+    def end_entry(self) -> None:
+        """Close the current member (all of its bytes must have been written) and pad it."""
+        if not self.open_entry:
+            raise ValueError("tar: no entry is open")
+        if self.owed != 0:
+            raise ValueError("tar: entry is shorter than its size")
+        if self.padding > 0:
+            self.out.extend([0] * self.padding)
+        self.open_entry = False
+
+    def add(self, e: TarEntry, body: list[int]) -> None:
+        """A whole member: sets `e.size` from `body` for regular files."""
+        if has_body(e.typeflag):
+            e.size = len(body)
+        self.begin(e)
+        if has_body(e.typeflag):
+            self.write(body)
+        self.end_entry()
+
+    def add_file(self, name: str, body: list[int]) -> None:
+        """Regular file with mode 0644."""
+        self.add(file_entry(name, len(body)), body)
+
+    def add_dir(self, name: str) -> None:
+        """Directory with mode 0755."""
+        self.add(dir_entry(name), [])
+
+    def add_symlink(self, name: str, target: str) -> None:
+        """Symbolic link."""
+        self.add(symlink_entry(name, target), [])
+
+    def add_hardlink(self, name: str, target: str) -> None:
+        """Hard link to an earlier member."""
+        self.add(hardlink_entry(name, target), [])
+
+    def pending(self) -> int:
+        """Bytes waiting to be taken."""
+        return len(self.out)
+
+    def take(self) -> list[int]:
+        """Return the bytes produced so far and forget them."""
+        r: list[int] = self.out
+        self.out = []
+        return r
+
+    def finish(self) -> list[int]:
+        """Write the two zero blocks and return everything not yet taken."""
+        if self.open_entry:
+            raise ValueError("tar: an entry is still open")
+        if not self.closed:
+            self.out.extend([0] * (2 * BLOCK))
+            self.closed = True
+        return self.take()
+

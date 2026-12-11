@@ -3,3 +3,8 @@ planning/
 __tgcache__/
 *.exe
 *.zip
+tar_test_work/
+*.tar
+*.tgz
+tests/golden/rust/target/
+tests/golden/go/*.exe

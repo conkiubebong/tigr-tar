@@ -1,0 +1,394 @@
+"""tigr-tar unit tests: formats, streaming, errors, path safety, files on disk.
+
+Build and run natively (the file layer uses FFI, so `daomai run` cannot execute it):
+    daomai build tests/test_tar.tg --path . --path <deps> -o test_tar && ./test_tar
+See tests/run_tests.ps1 for the full command line.
+"""
+
+import fs
+import sys
+from compression_checks import crc32_range
+from tar import (
+    TarEntry, TarReader, TarWriter, GzipTarReader, GzipTarWriter, FORMAT_AUTO, FORMAT_USTAR,
+    FORMAT_PAX, FORMAT_GNU, FORMAT_V7, TYPE_REG, TYPE_DIR, TYPE_SYMLINK, TYPE_LINK, TYPE_XGLOBAL,
+    EV_NEED, EV_ENTRY, EV_DATA, EV_END, EV_EOF, utf8_encode, file_entry, dir_entry, symlink_entry,
+    hardlink_entry, read_all, enclosed_name, safe_join, link_is_safe, clean_components,
+    encode_header, gzip_tar, gunzip_tar,
+)
+from tar._header import (
+    put_octal, parse_numeric, put_base256, parse_pax, pax_record, parse_pax_int, octal_fits,
+)
+from tar_file import TarFile, TarFileWriter, extract_file, list_file, make_dirs
+from tar_sys import sys_open_read, sys_size, sys_close, sys_is_dir, SYS_NAME
+
+checks: list[int] = [0]
+
+
+def check(ok: bool, label: str) -> None:
+    checks[0] += 1
+    if not ok:
+        print("FAIL: " + label)
+        sys.exit(1)
+
+
+
+def rep(s: str, n: int) -> str:
+    parts: list[str] = []
+    for i in range(n):
+        parts.append(s)
+    return "".join(parts)
+
+
+def body(n: int, seed: int) -> list[int]:
+    out: list[int] = []
+    for i in range(n):
+        out.append((seed * 131 + i * 7 + (i >> 8) * 13) & 255)
+    return out
+
+
+def rejects_read(archive: list[int]) -> bool:
+    try:
+        r: TarReader = TarReader()
+        r.feed(archive)
+        while True:
+            ev: int = r.poll()
+            if ev == EV_NEED:
+                r.finish()
+                return False
+            if ev == EV_EOF:
+                return False
+    except ValueError:
+        return True
+    return False
+
+
+def rejects_write(e: TarEntry, fmt: int) -> bool:
+    try:
+        encode_header(e, fmt, [])
+    except ValueError:
+        return True
+    return False
+
+
+def collect(archive: list[int], step: int) -> list[TarEntry]:
+    """Read with the given chunk size and return entries; bodies are checked through size and crc in `crcs`."""
+    r: TarReader = TarReader()
+    out: list[TarEntry] = []
+    at: int = 0
+    done: bool = False
+    while not done:
+        if at < len(archive):
+            n: int = step
+            if at + n > len(archive):
+                n = len(archive) - at
+            r.feed(archive[at:at + n])
+            at += n
+        else:
+            r.finish()
+            done = True
+        more: bool = True
+        while more:
+            ev: int = r.poll()
+            if ev == EV_ENTRY:
+                if r.entry.typeflag != TYPE_XGLOBAL:
+                    out.append(r.entry)
+            elif ev == EV_EOF:
+                more = False
+                done = True
+            elif ev == EV_NEED:
+                more = False
+    return out
+
+
+def sample_archive(fmt: int) -> list[int]:
+    w: TarWriter = TarWriter()
+    w.set_format(fmt)
+    w.add_file("a.txt", [104, 105])
+    w.add_dir("d")
+    w.add_file("d/b.bin", body(1000, 3))
+    w.add_symlink("ln", "a.txt")
+    w.add_hardlink("hl", "a.txt")
+    return w.finish()
+
+
+# ---------------------------------------------------------------- numbers ---
+b8: list[int] = [0] * 8
+put_octal(b8, 0, 8, 420)
+check(b8 == [48, 48, 48, 48, 54, 52, 52, 0], "octal field layout")
+check(parse_numeric(b8, 0, 8) == 420, "octal parse")
+b12: list[int] = [0] * 12
+put_base256(b12, 0, 12, 9000000000)
+check(b12[0] == 128 and parse_numeric(b12, 0, 12) == 9000000000, "base-256 positive")
+put_base256(b12, 0, 12, -100)
+check(b12[0] == 255 and b12[11] == 156 and parse_numeric(b12, 0, 12) == -100, "base-256 negative")
+check(octal_fits(8, 2097151) and not octal_fits(8, 2097152) and not octal_fits(12, -1), "octal_fits")
+check(parse_pax_int("123") == 123 and parse_pax_int("-5") == -5 and parse_pax_int("12.75") == 12 and parse_pax_int("-0.5") == -1, "pax numbers")
+check(pax_record("path", "x") == utf8_encode("9 path=x\n"), "pax record length")
+check(pax_record("k", rep("v", 94))[0:3] == utf8_encode("101"), "pax record length crosses a digit")
+pk: list[str] = []
+pv: list[str] = []
+parse_pax(utf8_encode("9 path=x\n11 a=b=c d\n7 mt=1\n"), pk, pv)
+check(pk == ["path", "a", "mt"] and pv == ["x", "b=c d", "1"], "pax parse")
+
+# ------------------------------------------------------- round trips, sizes ---
+for fmt in [FORMAT_AUTO, FORMAT_USTAR, FORMAT_PAX, FORMAT_GNU]:
+    arc: list[int] = sample_archive(fmt)
+    check(len(arc) % 512 == 0 and len(arc) == 512 * 10, "archive size for format " + str(fmt))
+    for step in [1, 7, 511, 512, 513, 100000]:
+        es: list[TarEntry] = collect(arc, step)
+        check(len(es) == 5, "entry count step " + str(step))
+        check(es[0].name == "a.txt" and es[0].size == 2 and es[0].is_regular(), "first entry")
+        check(es[1].name == "d/" and es[1].is_dir(), "dir entry")
+        check(es[2].size == 1000 and es[3].is_symlink() and es[3].linkname == "a.txt", "symlink")
+        check(es[4].is_hardlink() and es[4].linkname == "a.txt" and es[4].size == 0, "hardlink")
+check(collect(sample_archive(FORMAT_USTAR), 512)[0].format == FORMAT_USTAR, "ustar detected")
+check(collect(sample_archive(FORMAT_GNU), 512)[0].format == FORMAT_GNU, "gnu detected")
+
+# bodies
+r: TarReader = TarReader()
+r.feed(sample_archive(FORMAT_AUTO))
+got: list[int] = []
+seen: int = 0
+while True:
+    ev: int = r.poll()
+    if ev == EV_ENTRY and r.entry.name == "d/b.bin":
+        seen = 1
+    elif ev == EV_DATA and seen == 1:
+        got.extend(r.data)
+    elif ev == EV_EOF or ev == EV_NEED:
+        break
+check(got == body(1000, 3), "body bytes")
+
+# ------------------------------------------------------------ long names ---
+long_split: str = "/".join(["segment0123456789"] * 6) + "/split-me.txt"
+long_flat: str = "long/" + rep("n", 150) + ".txt"
+long_link: str = rep("t", 150)
+uni: str = "dir/" + chr(252) + "n" + chr(239) + "-" + chr(21517) + chr(21069) + ".txt"
+for fmt2 in [FORMAT_AUTO, FORMAT_PAX, FORMAT_GNU]:
+    w2: TarWriter = TarWriter()
+    w2.set_format(fmt2)
+    w2.add_file(long_split, [1])
+    w2.add_file(long_flat, [2])
+    w2.add_file(uni, [3])
+    w2.add_symlink("l", long_link)
+    a2: list[int] = w2.finish()
+    e2: list[TarEntry] = collect(a2, 333)
+    check(e2[0].name == long_split and e2[1].name == long_flat and e2[2].name == uni and e2[3].linkname == long_link, "long names format " + str(fmt2))
+us: TarWriter = TarWriter()
+us.set_format(FORMAT_USTAR)
+us.add_file(long_split, [1])
+check(collect(us.finish(), 512)[0].name == long_split, "ustar prefix split")
+check(rejects_write(file_entry(long_flat, 0), FORMAT_USTAR), "ustar rejects unsplittable name")
+check(rejects_write(file_entry(uni, 0), FORMAT_USTAR), "ustar rejects non-ASCII")
+check(rejects_write(file_entry("a\0b", 0), FORMAT_PAX), "NUL in name rejected")
+big: TarEntry = file_entry("big", 5)
+big.uid = 3000000
+check(rejects_write(big, FORMAT_USTAR), "ustar rejects big uid")
+unm: TarEntry = file_entry("u", 0)
+unm.uname = rep("x", 40)
+check(rejects_write(unm, FORMAT_GNU), "gnu rejects long uname")
+
+# --------------------------------------------- numbers beyond octal, pax ---
+ent: TarEntry = file_entry("odd", 4)
+ent.uid = 3000000
+ent.gid = 4000000
+ent.mtime = -100
+ent.uname = rep("u", 40)
+ent.pax_set("SCHILY.xattr.user.k", "v")
+for fmt3 in [FORMAT_AUTO, FORMAT_PAX]:
+    w3: TarWriter = TarWriter()
+    w3.set_format(fmt3)
+    w3.add(ent, [1, 2, 3, 4])
+    e3: TarEntry = collect(w3.finish(), 100)[0]
+    check(e3.uid == 3000000 and e3.gid == 4000000 and e3.mtime == -100 and e3.uname == rep("u", 40), "pax numbers and names")
+    check(e3.pax_get("SCHILY.xattr.user.k") == "v" and e3.format == FORMAT_PAX, "pax record kept")
+gn: TarEntry = file_entry("odd", 1)
+gn.uid = 3000000
+gn.mtime = 9000000000
+w4: TarWriter = TarWriter()
+w4.set_format(FORMAT_GNU)
+w4.add(gn, [9])
+e4: TarEntry = collect(w4.finish(), 512)[0]
+check(e4.uid == 3000000 and e4.mtime == 9000000000, "gnu base-256")
+
+# ------------------------------------------------------------- errors ---
+good: list[int] = sample_archive(FORMAT_AUTO)
+bad: list[int] = good[:]
+bad[10] = bad[10] ^ 1
+check(rejects_read(bad), "bad checksum")
+check(rejects_read(good[0:300]), "truncated header")
+check(rejects_read(good[0:1100]), "truncated body")
+check(not rejects_read(good[0:1536]), "archive ends between entries")
+check(not rejects_read([]), "empty input is an empty archive")
+check(not rejects_read(good[0:len(good) - 512]), "single trailing zero block accepted")
+sparse: list[int] = sample_archive(FORMAT_USTAR)
+sparse[156] = 83
+sum2: int = 0
+for i in range(512):
+    if i >= 148 and i < 156:
+        sum2 += 32
+    else:
+        sum2 += sparse[i]
+for i in range(6):
+    sparse[153 - i] = 48 + ((sum2 >> (3 * i)) & 7)
+check(rejects_read(sparse), "sparse entries rejected with an error")
+garbage: list[int] = [0] * 512 + good[0:512]
+check(rejects_read(garbage), "header after a zero block")
+w5: TarWriter = TarWriter()
+w5.begin(file_entry("x", 3))
+w5.write([1, 2])
+try:
+    w5.end_entry()
+    check(False, "short entry not detected")
+except ValueError:
+    check(True, "short entry detected")
+w6: TarWriter = TarWriter()
+w6.begin(file_entry("x", 1))
+try:
+    w6.write([1, 2])
+    check(False, "long entry not detected")
+except ValueError:
+    check(True, "long entry detected")
+
+# global pax header is reported and not applied
+gw: list[int] = []
+gb: list[int] = pax_record("comment", "hi")
+gh: TarEntry = TarEntry()
+gh.name = "pax_global_header"
+gh.typeflag = TYPE_XGLOBAL
+gh.size = len(gb)
+encode_header(gh, FORMAT_USTAR, gw)
+gw.extend(gb)
+gw.extend([0] * (512 - len(gb) % 512))
+gw.extend(sample_archive(FORMAT_USTAR))
+rg: TarReader = TarReader()
+rg.feed(gw)
+first: int = rg.poll()
+check(first == EV_ENTRY and rg.entry.typeflag == TYPE_XGLOBAL and rg.entry.pax_get("comment") == "hi", "global header event")
+
+# ---------------------------------------------------------------- gzip ---
+src: list[int] = sample_archive(FORMAT_PAX)
+zipped: list[int] = gzip_tar(src, 6)
+check(zipped[0] == 31 and zipped[1] == 139 and gunzip_tar(zipped, 1000000) == src, "gzip round trip")
+gr: GzipTarReader = GzipTarReader(1000000)
+count: int = 0
+for i in range(len(zipped)):
+    gr.feed([zipped[i]])
+    while True:
+        gev: int = gr.poll()
+        if gev == EV_ENTRY:
+            count += 1
+        if gev == EV_NEED or gev == EV_EOF:
+            break
+gr.finish()
+check(count == 5, "gzip reader byte by byte")
+gw2: GzipTarWriter = GzipTarWriter(6)
+gw2.writer.add_file("z", [1, 2, 3])
+packed: list[int] = gw2.take()
+packed.extend(gw2.finish())
+check(len(collect(gunzip_tar(packed, 100000), 512)) == 1, "gzip writer")
+bomb_failed: bool = False
+try:
+    gunzip_tar(zipped, 100)
+except ValueError:
+    bomb_failed = True
+check(bomb_failed, "gzip output cap")
+
+# --------------------------------------------------------- path safety ---
+check(enclosed_name("a/b/c.txt") == "a/b/c.txt", "plain name")
+check(enclosed_name("./a//b/./c") == "a/b/c", "dots and doubled slashes cleaned")
+check(enclosed_name("a/../b") == "b", "inner .. allowed")
+check(enclosed_name("../a") == "", "leading ..")
+check(enclosed_name("a/../../b") == "", "climbing ..")
+check(enclosed_name("/etc/passwd") == "", "absolute")
+check(enclosed_name("\\windows\\x") == "", "backslash absolute")
+check(enclosed_name("C:\\x") == "" and enclosed_name("c:/x") == "" and enclosed_name("c:") == "", "drive letter")
+check(enclosed_name("a\\..\\..\\b") == "", "backslash traversal")
+check(enclosed_name("a\0b") == "" and enclosed_name("") == "", "NUL and empty")
+check(enclosed_name("./") == "." and enclosed_name("a/..") == ".", "root itself")
+check(safe_join("out", "x/y") == "out/x/y" and safe_join("out/", "x") == "out/x" and safe_join("out", "../x") == "", "safe_join")
+check(link_is_safe("d/l", "../a", False) and not link_is_safe("d/l", "../../a", False), "symlink escape")
+check(not link_is_safe("l", "/etc/passwd", False) and link_is_safe("l", "x/../y", False), "absolute symlink")
+check(link_is_safe("l", "a/b", True) and not link_is_safe("l", "../a", True), "hardlink target")
+
+# ------------------------------------------------------- files on disk ---
+base: str = "tar_test_work"
+check(make_dirs(base + "/x/y") and sys_is_dir(base + "/x/y"), "make_dirs")
+fs.write_bytes(base + "/src.bin", body(150000, 2))
+tw: TarFileWriter = TarFileWriter(base + "/a.tar", -1)
+tw.add(file_entry("one.txt", 3), [1, 2, 3])
+tw.add_dir("sub")
+tw.add(file_entry("sub/two.bin", 200000), body(200000, 9))
+tw.add(symlink_entry("sub/ln", "../one.txt"), [])
+tw.add(symlink_entry("evil", "/etc/passwd"), [])
+tw.add_path("copied.bin", base + "/src.bin")
+tw.close()
+tf: TarFile = TarFile(base + "/a.tar")
+check(len(tf.entries) == 6, "indexed entries")
+check(tf.find("sub/two.bin") == 2 and tf.find("nope") == -1, "find")
+check(tf.read(0, 10) == [1, 2, 3], "read body")
+check(tf.read_range(2, 70000, 5000) == body(200000, 9)[70000:75000], "read_range")
+check(tf.read_range(2, 199998, 100) == body(200000, 9)[199998:200000], "read_range at the end")
+check(len(tf.read_range(2, 300000, 5)) == 0, "read_range past the end")
+too_big: bool = False
+try:
+    tf.read(2, 10)
+except ValueError:
+    too_big = True
+check(too_big, "read size cap")
+check(tf.entries[5].size == 150000, "add_path streamed a file")
+tf.close()
+ex = extract_file(base + "/a.tar", base + "/out", True, 1000000)
+check(ex.files == 3 and ex.dirs == 1 and len(ex.skipped) == 2, "extract counts")
+check(fs.read_bytes(base + "/out/one.txt") == [1, 2, 3], "extracted file")
+check(fs.read_bytes(base + "/out/sub/two.bin") == body(200000, 9), "extracted big file")
+check(fs.read_bytes(base + "/out/copied.bin") == body(150000, 2), "copied file equals its source")
+check("symbolic link escapes" in ex.skipped[1], "escaping symlink reported")
+# gzip on disk
+gz: TarFileWriter = TarFileWriter(base + "/a.tgz", 6)
+gz.add(file_entry("g.txt", 2), [7, 8])
+gz.add(file_entry("g2.bin", 100000), body(100000, 4))
+gz.close()
+check(len(list_file(base + "/a.tgz", 10000000)) == 2 and list_file(base + "/a.tgz", 10000000)[1].size == 100000, "list_file gzip")
+check(len(list_file(base + "/a.tar", 10000000)) == 6, "list_file plain")
+ex2 = extract_file(base + "/a.tgz", base + "/out2", True, 10000000)
+check(ex2.files == 2 and fs.read_bytes(base + "/out2/g2.bin") == body(100000, 4), "extract gzip")
+# zip-slip
+evil: TarWriter = TarWriter()
+evil.add_file("../escape.txt", [1])
+evil.add_file("ok.txt", [2])
+fs.write_bytes(base + "/evil.tar", evil.finish())
+refused: bool = False
+try:
+    extract_file(base + "/evil.tar", base + "/out3", True, 1000)
+except ValueError:
+    refused = True
+check(refused, "strict extraction refuses ../")
+check(not sys_is_dir(base + "/escape.txt"), "nothing written outside")
+ex3 = extract_file(base + "/evil.tar", base + "/out4", False, 1000)
+check(ex3.files == 1 and len(ex3.skipped) == 1 and fs.read_bytes(base + "/out4/ok.txt") == [2], "lenient extraction skips and goes on")
+evil2: TarWriter = TarWriter()
+evil2.add_file("/abs.txt", [1])
+fs.write_bytes(base + "/evil2.tar", evil2.finish())
+refused2: bool = False
+try:
+    extract_file(base + "/evil2.tar", base + "/out5", True, 1000)
+except ValueError:
+    refused2 = True
+check(refused2, "strict extraction refuses absolute names")
+trunc: list[int] = fs.read_bytes(base + "/a.tar")
+fs.write_bytes(base + "/cut.tar", trunc[0:2000])
+cut_fail: bool = False
+try:
+    TarFile(base + "/cut.tar")
+except ValueError:
+    cut_fail = True
+check(cut_fail, "indexing a truncated file fails")
+
+print("tigr-tar: " + str(checks[0]) + " checks passed on " + SYS_NAME)
+
+
+
+
+
+
