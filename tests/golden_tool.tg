@@ -11,7 +11,7 @@ format, so equal listings mean equal reading.
 
 import fs
 import sys
-from compression_checks import crc32_range
+from compression.compression_checks import crc32_range
 from tar import (
     TarEntry, TarReader, GzipTarReader, FORMAT_AUTO, FORMAT_USTAR, FORMAT_PAX, FORMAT_GNU,
     TYPE_REG, TYPE_DIR, TYPE_SYMLINK, TYPE_LINK, TYPE_XGLOBAL, EV_NEED, EV_ENTRY, EV_DATA,

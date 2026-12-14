@@ -6,7 +6,7 @@ TarFile reads one header at a time and one body range at a time, Extractor and t
 64 KiB pieces.
 """
 
-from compression_stream import GzipDecoder, GzipEncoder, gzip_decoder, gzip_encoder
+from compression.compression_stream import GzipDecoder, GzipEncoder, gzip_decoder, gzip_encoder
 from tar._header import (
     BLOCK, TarEntry, TYPE_XGLOBAL, TYPE_DIR, file_entry, dir_entry, has_body,
 )

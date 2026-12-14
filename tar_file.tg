@@ -1,6 +1,6 @@
 """File-backed tar: TarFile (indexed ranged reads), Extractor, extract_file, list_file, TarFileWriter.
 
-Needs the `tar_sys` layer; see README ("Platforms"). The sans-IO core is in `tar`.
+Needs the `tar_sys` layer; see tar/docs/platforms.md. The sans-IO core is in `tar`.
 """
 
 from tar._file import (

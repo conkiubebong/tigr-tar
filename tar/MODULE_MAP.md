@@ -1,4 +1,4 @@
-﻿# Module map
+# Module map
 
 ## Capabilities
 
@@ -19,10 +19,11 @@ Distribution `tigr-tar` exposes `import tar` (sans-IO core), `import tar_file` (
 
 ## Source ownership
 
-- `tar/__init__.tg` re-exports the core. `tar_file.tg` re-exports the file layer. Tests and golden helpers are under `tests/`.
+- `tar/__init__.tg` re-exports the core. `tar_file.tg` (root) re-exports the file layer in `tar/_file.tg`. `tar_sys.tg` and `tar_sys_linux.tg` (root) are the platform layers. Documentation is in `tar/docs/`. Tests and golden helpers are under `tests/`.
 
 ## Dependencies
 
-- `tar` imports `compression_stream` from `tigr-compression` (`GzipTarReader`, `GzipTarWriter`, `gzip_tar`, `gunzip_tar`).
-- `tar_file` imports `tar_sys` (this module) and `compression_stream`.
-- `tigr-compression` v0.2.0 needs `tigr-deflate` v0.2.0, `tigr-base64` v0.1.5, `tigr-bytesutil` v0.1.5.
+- `tar` imports `compression.compression_stream` from `tigr-compression` (`GzipTarReader`, `GzipTarWriter`, `gzip_tar`, `gunzip_tar`).
+- `tar_file` imports `tar_sys` (this module) and `compression.compression_stream`.
+- The tests also import `compression.compression_checks`.
+- `tigr-compression` needs the `compression/` folder layout, which is newer than its v0.2.0 release; it in turn needs `tigr-deflate`, `tigr-base64` and `tigr-bytesutil`.

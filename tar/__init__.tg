@@ -1,6 +1,6 @@
 """tigr-tar: tar archives (ustar, pax, GNU), streaming reader and writer, gzip wrapping, path safety.
 
-See README.md. The file-backed layer lives in `tar._file` and needs the `tar_sys` module.
+See tar/docs/README.md. The file-backed layer lives in `tar._file` and needs the `tar_sys` module.
 """
 
 from tar._text import utf8_encode, utf8_decode
