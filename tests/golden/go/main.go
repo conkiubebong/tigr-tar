@@ -1,4 +1,4 @@
-// Golden helper for tigr-tar: writes archives with Go's archive/tar and lists archives.
+// Golden helper for tigr_tar: writes archives with Go's archive/tar and lists archives.
 //
 //	tar_golden write SPEC OUTDIR   writes go-ustar.tar go-pax.tar go-gnu.tar go-pax.tar.gz (+ .expected listings)
 //	tar_golden list ARCHIVE OUT    writes the canonical listing of a .tar or .tar.gz

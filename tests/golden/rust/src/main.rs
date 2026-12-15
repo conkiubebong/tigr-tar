@@ -1,4 +1,4 @@
-// Golden helper for tigr-tar: writes archives with the Rust `tar` crate (0.4.46) and lists archives.
+// Golden helper for tigr_tar: writes archives with the Rust `tar` crate (0.4.46) and lists archives.
 //
 //   tar_golden write SPEC OUTDIR   writes rust-ustar.tar rust-gnu.tar rust-gnu.tar.gz (+ .expected listings)
 //   tar_golden list ARCHIVE OUT    writes the canonical listing of a .tar or .tar.gz

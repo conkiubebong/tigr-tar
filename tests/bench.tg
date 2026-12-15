@@ -1,4 +1,4 @@
-"""Throughput of tigr-tar on the real compiler: in-memory write and read, and the file layer.
+"""Throughput of tigr_tar on the real compiler: in-memory write and read, and the file layer.
 
     bench                      (builds its own 16 MB of data; prints MB/s)
 """

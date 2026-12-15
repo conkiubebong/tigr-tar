@@ -1,4 +1,4 @@
-"""Linux x86-64 file layer of tigr-tar: ranged reads and sequential writes through libc.
+"""Linux x86-64 file layer of tigr_tar: ranged reads and sequential writes through libc.
 
 Select it with a file named `tar_sys.tg` next to the program containing one line:
 

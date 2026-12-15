@@ -14,7 +14,7 @@ param([string]$Daomai = $(if ($env:DAOMAI) { $env:DAOMAI } else { 'daomai' }), [
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 $parent = Split-Path $root -Parent
-$tmp = Join-Path ([IO.Path]::GetTempPath()) ('tigr-tar-tests-' + [Guid]::NewGuid().ToString('N'))
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ('tigr_tar-tests-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $paths = @('--path', $root)
 foreach ($sibling in 'tigr_compression', 'tigr_deflate', 'tigr_base64', 'tigr_bytesutil') {

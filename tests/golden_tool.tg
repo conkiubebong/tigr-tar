@@ -1,4 +1,4 @@
-"""Golden helper for tigr-tar, the Tigr side of the comparison with Go and Rust.
+"""Golden helper for tigr_tar, the Tigr side of the comparison with Go and Rust.
 
     golden_tool write SPEC OUTDIR   writes tigr-ustar.tar tigr-pax.tar tigr-gnu.tar tigr-auto.tar
                                     tigr-pax.tar.gz with an .expected listing next to each

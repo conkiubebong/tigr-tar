@@ -1,4 +1,4 @@
-"""tigr-tar unit tests: formats, streaming, errors, path safety, files on disk.
+"""tigr_tar unit tests: formats, streaming, errors, path safety, files on disk.
 
 Build and run natively (the file layer uses FFI, so `daomai run` cannot execute it):
     daomai build tests/test_tar.tg --path . --path <deps> -o test_tar && ./test_tar
@@ -385,7 +385,7 @@ except ValueError:
     cut_fail = True
 check(cut_fail, "indexing a truncated file fails")
 
-print("tigr-tar: " + str(checks[0]) + " checks passed on " + SYS_NAME)
+print("tigr_tar: " + str(checks[0]) + " checks passed on " + SYS_NAME)
 
 
 

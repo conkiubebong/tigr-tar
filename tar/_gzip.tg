@@ -1,4 +1,4 @@
-"""gzip wrapping of the sans-IO tar reader and writer (tar.gz / .tgz) over tigr-compression."""
+"""gzip wrapping of the sans-IO tar reader and writer (tar.gz / .tgz) over tigr_compression."""
 
 from compression.compression_stream import GzipDecoder, GzipEncoder, gzip_decoder, gzip_encoder
 from tar._reader import TarReader

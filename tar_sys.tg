@@ -1,4 +1,4 @@
-"""Windows file layer of tigr-tar: ranged reads and sequential writes through kernel32.
+"""Windows file layer of tigr_tar: ranged reads and sequential writes through kernel32.
 
 This is the default `tar_sys` module. A Linux program puts a one-line file named `tar_sys.tg`
 next to its sources (local files win over installed modules):
@@ -6,7 +6,7 @@ next to its sources (local files win over installed modules):
     from tar_sys_linux import *
 
 The compiler cannot pick code by target (no `sys.platform`, no conditional import), so the
-two layers expose the same eight functions and everything else in tigr-tar is platform neutral.
+two layers expose the same eight functions and everything else in tigr_tar is platform neutral.
 Handles are plain ints; -1 means failure. Data is `list[int]` with values 0..255.
 """
 

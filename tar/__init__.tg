@@ -1,4 +1,4 @@
-"""tigr-tar: tar archives (ustar, pax, GNU), streaming reader and writer, gzip wrapping, path safety.
+"""tigr_tar: tar archives (ustar, pax, GNU), streaming reader and writer, gzip wrapping, path safety.
 
 See tar/docs/README.md. The file-backed layer lives in `tar._file` and needs the `tar_sys` module.
 """
