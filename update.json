@@ -1,6 +1,10 @@
 {
   "name": "tigr_tar",
   "description": "Tar archives for Tigr: ustar, pax and GNU readers and writers, gzip wrapping, streaming, path safety.",
+  "summary": "Tar archives: read and write ustar, pax and GNU formats, gzip wrapping, chunked streaming, on-disk files, and path safety against zip-slip and link escapes.",
+  "domain": "compression",
+  "use_when": "Use it to create or extract .tar and .tar.gz; for .zip archives use tigr_zip.",
+  "keywords": ["tar", "tar.gz", "tgz", "ustar", "pax", "archive", "gzip", "extract"],
   "latest": "v0.1.0",
   "versions": {
     "v0.1.0": {
