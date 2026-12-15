@@ -17,11 +17,11 @@ Errors are `ValueError`.
 | `tar: read error`, `tar: write failed` | a file operation returned less than asked |
 | `tar: more data than the entry size`, `tar: entry is shorter than its size` | the written bytes do not match `entry.size` |
 
-Errors from the gzip layer start with `tigr-compression:`.
+Errors from the gzip layer start with `tigr_compression:`.
 
 ## Build errors
 
-- ``module `compression.compression_stream` not found`` or a similar name: the installed `tigr-compression` is missing or
+- ``module `compression.compression_stream` not found`` or a similar name: the installed `tigr_compression` is missing or
   has the old flat layout (v0.2.0 and earlier releases). See [Dependencies](development.md#dependencies).
 - On Linux, `native DLL calls (@extern) are not supported on Linux` at run time means the program still uses the Windows
   layer: add the `tar_sys.tg` selector from [Platforms](platforms.md#linux).

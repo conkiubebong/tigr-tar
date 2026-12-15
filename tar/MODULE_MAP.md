@@ -2,7 +2,7 @@
 
 ## Capabilities
 
-Distribution `tigr-tar` exposes `import tar` (sans-IO core), `import tar_file` (files), `tar_sys` and `tar_sys_linux` (platform layers).
+Distribution `tigr_tar` exposes `import tar` (sans-IO core), `import tar_file` (files), `tar_sys` and `tar_sys_linux` (platform layers).
 
 | Capability | Public API | Source | Verified targets |
 | --- | --- | --- | --- |
@@ -23,7 +23,7 @@ Distribution `tigr-tar` exposes `import tar` (sans-IO core), `import tar_file` (
 
 ## Dependencies
 
-- `tar` imports `compression.compression_stream` from `tigr-compression` (`GzipTarReader`, `GzipTarWriter`, `gzip_tar`, `gunzip_tar`).
+- `tar` imports `compression.compression_stream` from `tigr_compression` (`GzipTarReader`, `GzipTarWriter`, `gzip_tar`, `gunzip_tar`).
 - `tar_file` imports `tar_sys` (this module) and `compression.compression_stream`.
 - The tests also import `compression.compression_checks`.
-- `tigr-compression` needs the `compression/` folder layout, which is newer than its v0.2.0 release; it in turn needs `tigr-deflate`, `tigr-base64` and `tigr-bytesutil`.
+- `tigr_compression` needs the `compression/` folder layout, which is newer than its v0.2.0 release; it in turn needs `tigr_deflate`, `tigr_base64` and `tigr_bytesutil`.

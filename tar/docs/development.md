@@ -12,14 +12,14 @@
 
 ## Dependencies
 
-`tigr-tar` imports `compression.compression_stream` from `tigr-compression`, and its tests also import
-`compression.compression_checks`. These names need a `tigr-compression` with the `compression/` folder layout, which is
-newer than its v0.2.0 release. `tigr-compression` needs `tigr-deflate`, `tigr-base64` and `tigr-bytesutil`.
+`tigr_tar` imports `compression.compression_stream` from `tigr_compression`, and its tests also import
+`compression.compression_checks`. These names need a `tigr_compression` with the `compression/` folder layout, which is
+newer than its v0.2.0 release. `tigr_compression` needs `tigr_deflate`, `tigr_base64` and `tigr_bytesutil`.
 
 With checkouts next to each other:
 
 ```sh
-daomai build app.tg --path ../tigr-tar --path ../tigr-compression --path ../tigr-deflate --path ../tigr-base64 --path ../tigr-bytesutil
+daomai build app.tg --path ../tigr_tar --path ../tigr_compression --path ../tigr_deflate --path ../tigr_base64 --path ../tigr_bytesutil
 ```
 
 ## Tests
@@ -28,7 +28,7 @@ daomai build app.tg --path ../tigr-tar --path ../tigr-compression --path ../tigr
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/run_tests.ps1 -Daomai <path to daomai> [-NoLinux] [-NoRust]
 ```
 
-Needs sibling checkouts of the four dependencies, Go on PATH, cargo (without `-NoRust`; `CARGO` may name it) and WSL for
+Needs sibling checkouts of the four dependencies, Go on PATH, cargo (`CARGO` may name it; without it the Rust comparisons are skipped with a message) and WSL for
 the Linux half.
 
 - `tests/test_tar.tg` (202 checks): numeric fields, every format, chunk sizes from 1 to 100000, long names, pax and
@@ -57,7 +57,7 @@ comparisons passed.
 | indexing 16 entries | 9 ms | 12 ms |
 | extracting to disk | 33 MB/s | 9 MB/s |
 
-Gzip adds the cost of tigr-compression. The archives Tigr writes for the golden spec have the same size as Go's for ustar,
+Gzip adds the cost of tigr_compression. The archives Tigr writes for the golden spec have the same size as Go's for ustar,
 pax and GNU.
 
 ## Origin

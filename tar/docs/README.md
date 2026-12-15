@@ -1,4 +1,4 @@
-# tigr-tar documentation
+# tigr_tar documentation
 
 - [Writing archives](writing.md): `TarWriter`, entries, streaming output.
 - [Reading archives](reading.md): `read_all`, `TarReader` events, entry fields.

@@ -1,4 +1,4 @@
-# tigr-tar
+# tigr_tar
 
 Tar archives for Tigr: reading and writing the ustar, pax (POSIX.1-2001) and GNU formats, gzip wrapping, streaming in
 any chunking, files on disk without loading the whole archive, and path safety for extraction (zip-slip, absolute names,
@@ -7,7 +7,7 @@ link escapes). Tested on Windows x64 and Linux x64.
 ## Install
 
 ```sh
-daomai install tigr-tar
+daomai install tigr_tar
 ```
 
 `update.json` does not list a release yet. Until it does, use a checkout and pass it and its dependencies with `--path`

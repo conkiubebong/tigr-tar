@@ -1,6 +1,6 @@
 # Gzip (`.tar.gz`)
 
-The gzip codec comes from [tigr-compression](https://github.com/conkiubebong/tigr-compression). Levels are 0 (stored) to
+The gzip codec comes from [tigr_compression](https://github.com/conkiubebong/tigr_compression). Levels are 0 (stored) to
 9, or -1 for the default 6. `max_output` caps the decompressed size, which limits decompression bombs. Concatenated gzip
 members are accepted.
 

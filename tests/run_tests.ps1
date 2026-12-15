@@ -1,8 +1,8 @@
-# Runs every test of tigr-tar from a clean checkout.
+# Runs every test of tigr_tar from a clean checkout.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 [-Daomai PATH] [-NoLinux] [-NoRust]
 #
-# Needs sibling checkouts of tigr-compression, tigr-deflate, tigr-base64 and tigr-bytesutil (or their released
+# Needs sibling checkouts of tigr_compression, tigr_deflate, tigr_base64 and tigr_bytesutil (or their released
 # versions installed under modules/), Go on PATH, and for -Rust cargo (set RUSTUP_HOME / CARGO_HOME if needed).
 # 1. tests/test_tar.tg      unit tests (formats, streaming, errors, path safety, files on disk), native build
 # 2. golden, Windows        archives written by Tigr (ustar, pax, GNU, auto, tar.gz) listed by Go archive/tar and
@@ -17,11 +17,10 @@ $parent = Split-Path $root -Parent
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ('tigr-tar-tests-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $paths = @('--path', $root)
-foreach ($sibling in 'tigr-compression', 'tigr-deflate', 'tigr-base64', 'tigr-bytesutil') {
+foreach ($sibling in 'tigr_compression', 'tigr_deflate', 'tigr_base64', 'tigr_bytesutil') {
     $dir = Join-Path $parent $sibling
     if (Test-Path $dir) { $paths += @('--path', $dir) }
 }
-$paths += @('--path', (Join-Path $parent 'tigr-bytesutil\bytes_utils\exports'))
 $linuxPaths = @('--path', (Join-Path $root 'tests\select_linux')) + $paths
 $spec = Join-Path $root 'tests\golden\spec.tsv'
 $fail = 0
@@ -39,8 +38,12 @@ function Step([string]$Name, [int]$Code) { if ($Code -ne 0) { Write-Host "FAILED
 $go = Join-Path $tmp 'go_golden.exe'
 Push-Location (Join-Path $root 'tests\golden\go'); go build -o $go .; Step 'go build' $LASTEXITCODE; Pop-Location
 $rs = $null
+$cargo = if ($env:CARGO) { $env:CARGO } else { 'cargo' }
+if (-not $NoRust -and -not (Get-Command $cargo -ErrorAction SilentlyContinue)) {
+    Write-Host "SKIP  Rust golden comparisons: cargo not found ($cargo)"
+    $NoRust = $true
+}
 if (-not $NoRust) {
-    $cargo = if ($env:CARGO) { $env:CARGO } else { 'cargo' }
     Push-Location (Join-Path $root 'tests\golden\rust')
     & $cargo build --release --target-dir (Join-Path $tmp 'rust-target') 2>&1 | Select-Object -Last 2
     Step 'cargo build' $LASTEXITCODE
