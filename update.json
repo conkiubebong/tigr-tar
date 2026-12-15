@@ -1,13 +1,24 @@
 {
   "name": "tigr_tar",
   "description": "Tar archives for Tigr: ustar, pax and GNU readers and writers, gzip wrapping, streaming, path safety.",
-  "latest": "",
-  "versions": {},
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_tar/releases/download/v0.1.0/tigr_tar-v0.1.0.zip",
+      "sha256": "045864ead0cf3198d80290c30b93e3ac97d91f63d00a8c7370f3d6634c337817",
+      "date": "2026-12-15",
+      "dependencies": {
+        "tigr_compression": "v0.3.0"
+      }
+    }
+  },
   "imports": [
     "tar",
     "tar_file",
     "tar_sys",
     "tar_sys_linux"
   ],
-  "verified_targets": []
+  "verified_targets": [
+    "windows-x64"
+  ]
 }
